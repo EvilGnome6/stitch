@@ -53,7 +53,7 @@ MATCH_FALLBACKS = (
     (0.3, 0.3),
 )
 # Bumped when match/seam defaults change so a stale app Resources engine is obvious.
-ENGINE_REVISION = "2026-12-05-multipanel-rigid"
+ENGINE_REVISION = "2026-12-06-multipanel-rigid-v"
 # Re-placing the booklet between scans rotates it slightly (seen 0.08–1.1°).
 # Translation alone cannot keep a line straight across the seam then, so the
 # strip refine estimates a rigid motion. Larger angles mean a bad lock.
@@ -616,31 +616,161 @@ def _piecewise_shift_profile(
     return ys_a[keep], dxs_a[keep], dys_a[keep]
 
 
+def _piecewise_shift_profile_hseam(
+    gray0: np.ndarray,
+    gray1: np.ndarray,
+    overlap: np.ndarray,
+    seam_y: int,
+    *,
+    strip: int = PIECEWISE_STRIP,
+    step: int = PIECEWISE_STEP,
+    half: int = PIECEWISE_HALF,
+    min_resp: float = PIECEWISE_MIN_RESP,
+    lf_sigma: float = PIECEWISE_LF_SIGMA,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Robust (x, dx, dy) samples along a horizontal seam (vertical adjacency)."""
+    W = gray0.shape[1]
+    h0 = cv.GaussianBlur(gray0.astype(np.float32), (0, 0), lf_sigma)
+    h1 = cv.GaussianBlur(gray1.astype(np.float32), (0, 0), lf_sigma)
+    xs: list[float] = []
+    dxs: list[float] = []
+    dys: list[float] = []
+    for xc in range(strip, W - strip, step):
+        x0, x1 = xc - strip // 2, xc + strip // 2
+        y0, y1 = seam_y - half, seam_y + half
+        if y0 < 0 or y1 > gray0.shape[0]:
+            continue
+        mm = overlap[y0:y1, x0:x1]
+        if float(mm.mean()) < 0.9:
+            continue
+        a = h0[y0:y1, x0:x1].copy()
+        b = h1[y0:y1, x0:x1].copy()
+        a[~mm] = 0
+        b[~mm] = 0
+        win = np.hanning(a.shape[0])[:, None] * np.hanning(a.shape[1])[None, :]
+        shift, resp = cv.phaseCorrelate(a * win, b * win)
+        if resp < min_resp:
+            continue
+        xs.append(float(xc))
+        dxs.append(float(shift[0]))
+        dys.append(float(shift[1]))
+    if len(xs) < 8:
+        return (
+            np.asarray(xs, dtype=np.float64),
+            np.asarray(dxs, dtype=np.float64),
+            np.asarray(dys, dtype=np.float64),
+        )
+    xs_a = np.asarray(xs, dtype=np.float64)
+    dxs_a = np.asarray(dxs, dtype=np.float64)
+    dys_a = np.asarray(dys, dtype=np.float64)
+    med_x = float(np.median(dxs_a))
+    mad_x = float(np.median(np.abs(dxs_a - med_x))) + 1e-6
+    med_y = float(np.median(dys_a))
+    keep = (np.abs(dxs_a - med_x) < 4.0 * 1.4826 * mad_x) & (
+        np.abs(dys_a - med_y) < 5.0
+    )
+    return xs_a[keep], dxs_a[keep], dys_a[keep]
+
+
 def piecewise_align_pair(
     images: list[np.ndarray],
     masks: list[np.ndarray],
     corners: list[tuple[int, int]],
     *,
     max_passes: int = PIECEWISE_MAX_PASSES,
+    axis: str = "h",
 ) -> tuple[list[np.ndarray], list[np.ndarray], list[tuple[int, int]]]:
-    """Remap the right panel so overlap content tracks the left along the seam.
+    """Remap the second panel so overlap content tracks the first along the seam.
 
-    Global affine (BA + content refine) still leaves a slowly varying ±1–3px
-    residual on soft/halftone booklet scans. Measuring that residual with
-    low-pass phase correlation (avoids ~6px screen-period aliases) and
-    applying a smooth 1D remap of the right panel matches ICE much more
-    closely. Returns full-canvas images/masks with shared origin corners.
+    Global rigid still leaves a slowly varying ±1–3px residual on soft/halftone
+    booklet scans. Measuring that residual with low-pass phase correlation
+    (avoids ~6px screen-period aliases) and applying a smooth 1D remap of the
+    moving panel matches ICE much more closely. ``axis='h'`` = vertical seam
+    (profile vs y); ``axis='v'`` = horizontal seam (profile vs x).
     """
     if len(images) != 2:
         return images, masks, corners
 
+    axis = "v" if axis in ("v", "vertical", "y") else "h"
     cans, mcans, x0, y0, W, H = _pair_to_canvas(images, masks, corners)
+
+    if axis == "v":
+        oy0, oy1, mid = _overlap_mid_y(mcans)
+        if mid < 0:
+            return images, masks, corners
+        order = sorted(range(2), key=lambda i: corners[i][1])
+        a_i, b_i = order[0], order[1]
+        if corners[0] == corners[1]:
+            a_i, b_i = 0, 1
+            mid_row = H // 2
+            if int((mcans[1][:mid_row] > 0).sum()) > int(
+                (mcans[0][:mid_row] > 0).sum()
+            ):
+                a_i, b_i = 1, 0
+        g_fixed = cv.cvtColor(cans[a_i], cv.COLOR_BGR2GRAY)
+        moving = cans[b_i]
+        moving_m = mcans[b_i]
+        fade = ((mcans[0] > 0) & (mcans[1] > 0)).astype(np.float32)
+        fade = cv.GaussianBlur(fade, (0, 0), 12)
+        band = np.zeros(H, dtype=np.float32)
+        half_band = max(180, (oy1 - oy0) // 2)
+        band[max(0, mid - half_band) : min(H, mid + half_band)] = 1.0
+        band = cv.GaussianBlur(band.reshape(-1, 1), (0, 0), 50).ravel()
+        fade = fade * band.reshape(-1, 1)
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        for _ in range(max_passes):
+            g_moving = cv.cvtColor(moving, cv.COLOR_BGR2GRAY)
+            ov = (mcans[a_i] > 0) & (moving_m > 0)
+            xs, dxs, dys = _piecewise_shift_profile_hseam(
+                g_fixed, g_moving, ov, mid
+            )
+            if len(xs) < 8:
+                break
+            mean_abs = float(np.mean(np.abs(dys)) + np.mean(np.abs(dxs)))
+            if mean_abs < PIECEWISE_CONVERGE_PX * 2.0:
+                break
+            xs_ext = np.concatenate([[0.0], xs, [float(W - 1)]])
+            dy_col = np.interp(
+                np.arange(W), xs_ext, np.concatenate([[dys[0]], dys, [dys[-1]]])
+            ).astype(np.float32)
+            dx_col = np.interp(
+                np.arange(W), xs_ext, np.concatenate([[dxs[0]], dxs, [dxs[-1]]])
+            ).astype(np.float32)
+            dy_col = cv.GaussianBlur(
+                dy_col.reshape(1, -1), (0, 0), PIECEWISE_SMOOTH_SIGMA
+            ).ravel()
+            dx_col = cv.GaussianBlur(
+                dx_col.reshape(1, -1), (0, 0), PIECEWISE_SMOOTH_SIGMA
+            ).ravel()
+            map_x = xx + dx_col.reshape(1, -1) * fade
+            map_y = yy + dy_col.reshape(1, -1) * fade
+            moving = cv.remap(
+                moving, map_x, map_y, cv.INTER_CUBIC, borderMode=cv.BORDER_REFLECT
+            )
+            moving_m = cv.remap(
+                moving_m,
+                map_x,
+                map_y,
+                cv.INTER_NEAREST,
+                borderMode=cv.BORDER_CONSTANT,
+            )
+        cans[b_i] = moving
+        mcans[b_i] = moving_m
+        return cans, mcans, [(x0, y0), (x0, y0)]
+
     ox0, ox1, mid = _overlap_mid_x(mcans)
     if mid < 0:
         return images, masks, corners
 
     order = sorted(range(2), key=lambda i: corners[i][0])
     left_i, right_i = order[0], order[1]
+    if corners[0] == corners[1]:
+        left_i, right_i = 0, 1
+        mid_col = W // 2
+        if int((mcans[1][:, :mid_col] > 0).sum()) > int(
+            (mcans[0][:, :mid_col] > 0).sum()
+        ):
+            left_i, right_i = 1, 0
     g_left = cv.cvtColor(cans[left_i], cv.COLOR_BGR2GRAY)
     right = cans[right_i]
     right_m = mcans[right_i]
@@ -1885,9 +2015,9 @@ def stitch_two_planar(
     """Stitch one adjacent pair with the overlap-strip planar engine.
 
     Default: translation strip lock + bounded rigid (Euclidean) refine on the
-    overlap so re-seated scans (~0.1–1°) stay straight across the join.
-    ``allow_rotation=False`` forces translation only (used when stacking
-    already-rigid rows so we don't re-warp a finished row).
+    overlap so re-seated scans (~0.1–1°) stay straight across the join, then a
+    1D piecewise strip remap for leftover ±1–3px seam residuals. Pass
+    ``allow_rotation=False`` only when a pure translation lock is required.
     """
     axis = "v" if axis in ("v", "vertical", "y") else "h"
     tx, ty, reg = register_pair_translation(
@@ -1910,7 +2040,10 @@ def stitch_two_planar(
         imgs_t, masks_t = place_pair_rigid(left, right, left_mask, *fallback)
         residual_t = overlap_residual(imgs_t, masks_t)
         rigid["residual_translation"] = residual_t
-        if residual_t["p90_px"] <= residual["p90_px"]:
+        # Prefer the lower p90 when both measured; ignore empty (inf) residuals.
+        t_p90 = float(residual_t.get("p90_px", float("inf")))
+        r_p90 = float(residual.get("p90_px", float("inf")))
+        if np.isfinite(t_p90) and (not np.isfinite(r_p90) or t_p90 <= r_p90):
             images, masks, residual = imgs_t, masks_t, residual_t
             A, t = fallback
             rigid["rotation_deg"] = 0.0
@@ -1918,6 +2051,14 @@ def stitch_two_planar(
     rigid["residual"] = residual
     reg.update(rigid)
     corners: list[tuple[int, int]] = [(0, 0), (0, 0)]
+
+    images, masks, corners = piecewise_align_pair(
+        images, masks, corners, axis=axis
+    )
+    residual_pw = overlap_residual(images, masks)
+    if residual_pw.get("n", 0) >= 6:
+        reg["residual_piecewise"] = residual_pw
+        reg["residual"] = residual_pw
 
     images = balance_overlap_gain(images, masks, corners)
     seam_x = -1
@@ -2359,11 +2500,15 @@ def stitch_grid_2x2(
     blend_strength: int = BLEND_STRENGTH,
     overlap_frac: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
-    """2×2 booklet grid: rigid H rows, then translation-only vertical join.
+    """2×2 booklet grid: rigid H rows, then rigid vertical join of the rows.
 
     Each row gets a bounded Euclidean refine so re-seated scans stay straight.
-    The vertical join is translation-only so we do not re-warp a finished row
-    (which would undo the row's internal lock).
+    Rows often carry different residual rotations (booklet flipped on the
+    glass); stacking them translation-only leaves a large dy(x) across the
+    horizontal seam (guitar neck / mid-grid). A rigid of the whole top row
+    onto the bottom preserves each row's internal H lock while killing that
+    shear. Piecewise strip remap (inside ``stitch_two_planar``) cleans the
+    last ±1–3px.
     """
     tl, tr, bl, br = grid
     top, _top_m, top_meta = stitch_two_planar(
@@ -2403,7 +2548,7 @@ def stitch_grid_2x2(
         blend_strength=blend_strength,
         overlap_frac=None,
         axis="v",
-        allow_rotation=False,
+        allow_rotation=True,
     )
     meta = {
         "registrations": [
@@ -2416,6 +2561,7 @@ def stitch_grid_2x2(
             float(top_meta.get("rotation_deg") or 0.0),
             float(bot_meta.get("rotation_deg") or 0.0),
         ],
+        "vert_rotation_deg": float(vert_meta.get("rotation_deg") or 0.0),
         "vert_tx_ty": (vert_meta.get("tx"), vert_meta.get("ty")),
         "engine_revision": ENGINE_REVISION,
         "pipeline": "overlap-strip-grid-2x2-rigid",
