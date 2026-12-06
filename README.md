@@ -34,7 +34,7 @@ cd engine && ./setup.sh
 
 Inputs are sorted by filename unless you pass `--keep-order`. Output defaults to `<first>-stitched.tif`.
 
-Default pipeline: predicted overlap strips → phase correlation + ECC → rigid strip refine when a small rotation helps → 1D piecewise seam remap → gain + soft feather. Three or more inputs use H/V strip locks; 2×2 grids stitch each row rigidly, then rigidly stack the rows (booklet re-seat often leaves different row rotations). Pass `--legacy-opencv-stitcher` only for A/B against the old `cv.detail` path. No straighten / crop / autocomplete UI.
+Default pipeline: predicted overlap strips → phase correlation + ECC → rigid strip refine when a small rotation helps → 1D piecewise seam remap → gain + soft feather. Three or more inputs use H/V strip locks; 2×2 grids discover topology at 0.25× (parallel), then stitch each row rigidly and rigidly stack the rows. Pass `--legacy-opencv-stitcher` only for A/B against the old `cv.detail` path. No straighten / crop / autocomplete UI.
 
 ## License
 
