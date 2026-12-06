@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import cv2 as cv
@@ -53,21 +54,26 @@ MATCH_FALLBACKS = (
     (0.3, 0.3),
 )
 # Bumped when match/seam defaults change so a stale app Resources engine is obvious.
-ENGINE_REVISION = "2026-12-06-multipanel-rigid-v"
+ENGINE_REVISION = "2026-12-06-multipanel-fast"
 # Re-placing the booklet between scans rotates it slightly (seen 0.08–1.1°).
 # Translation alone cannot keep a line straight across the seam then, so the
 # strip refine estimates a rigid motion. Larger angles mean a bad lock.
 RIGID_MAX_ROT_DEG = 2.0
 RIGID_MIN_EFFECT_PX = 0.5
 RIGID_ECC_PYRAMID = ((0.25, 2.0), (0.5, 2.0), (1.0, 1.5))  # (scale, blur sigma)
-RIGID_ECC_ITERATIONS = 200
-RIGID_ECC_EPS = 1e-7
+RIGID_ECC_ITERATIONS = 80
+RIGID_ECC_EPS = 1e-6
+RIGID_ECC_SKIP_FULL_CC = 0.995  # skip 1.0× level when mid pyramid already locks
 RIGID_STRIP_MARGIN = 64  # px kept off strip borders (rotation swings ends)
 RIGID_MAX_SHIFT_PX = 40.0  # refine may not move the lock further than this
 RESIDUAL_PATCH = 256
-RESIDUAL_STEP_Y = 150
-RESIDUAL_COLS = 6
+RESIDUAL_STEP_Y = 220
+RESIDUAL_COLS = 4
 SEAM_SEARCH_FRAC = 0.6
+# Stop trying more overlap fracs once NCC + phase are this strong.
+STRIP_EARLY_NCC = 0.78
+STRIP_EARLY_PHASE = 0.40
+STRIP_COARSE_LONG_EDGE_PHASE = 720  # phase probe; ECC still uses STRIP_COARSE_LONG_EDGE
 # Frequency-split: wide LF feather hides seams/tone jumps; hard HF keeps screen.
 BLEND_STRENGTH = 5
 # "seam"=narrow mid-overlap feather (ICE-like); "no"=hard paste; also freq/feather/multiband.
@@ -87,16 +93,18 @@ REFINE_MIN_RESP = 0.15  # phaseCorrelate response floor per band
 # After global translation, residual dy(y) along the seam is still ±1–3px on
 # soft/halftone booklets. A 1D remap of the right panel removes most of it
 # without introducing panel rotation.
-PIECEWISE_MAX_PASSES = 3
+PIECEWISE_MAX_PASSES = 2
 PIECEWISE_STRIP = 90
-PIECEWISE_STEP = 30
+PIECEWISE_STEP = 48
 PIECEWISE_HALF = 70
 PIECEWISE_MIN_RESP = 0.08
-PIECEWISE_CONVERGE_PX = 0.10
+PIECEWISE_CONVERGE_PX = 0.12
 # Prefer LF blur over DoG/high-pass: the ~6px halftone screen creates
 # false phaseCorrelate peaks that can "converge" on the wrong period.
 PIECEWISE_LF_SIGMA = 2.5
 PIECEWISE_SMOOTH_SIGMA = 30.0
+# Parallel coarse pair probes during multi-panel discovery.
+DISCOVER_WORKERS = 4
 
 
 class StitchError(Exception):
@@ -1323,9 +1331,17 @@ def _ecc_translation(
     # Mild blur stabilizes ECC on screened print.
     a = cv.GaussianBlur(a, (0, 0), 1.0)
     b = cv.GaussianBlur(b, (0, 0), 1.0)
+    long_edge = max(a.shape[0], a.shape[1])
+    scale = 1.0
+    if long_edge > STRIP_COARSE_LONG_EDGE:
+        scale = STRIP_COARSE_LONG_EDGE / float(long_edge)
+        a = cv.resize(a, None, fx=scale, fy=scale, interpolation=cv.INTER_AREA)
+        b = cv.resize(b, None, fx=scale, fy=scale, interpolation=cv.INTER_AREA)
     a8 = np.clip(a, 0, 255).astype(np.uint8)
     b8 = np.clip(b, 0, 255).astype(np.uint8)
-    warp = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy]], dtype=np.float32)
+    warp = np.array(
+        [[1.0, 0.0, dx * scale], [0.0, 1.0, dy * scale]], dtype=np.float32
+    )
     criteria = (
         cv.TERM_CRITERIA_EPS | cv.TERM_CRITERIA_COUNT,
         STRIP_ECC_ITERATIONS,
@@ -1343,7 +1359,7 @@ def _ecc_translation(
         )
     except cv.error:
         return dx, dy, 0.0
-    return float(warp[0, 2]), float(warp[1, 2]), float(cc)
+    return float(warp[0, 2]) / scale, float(warp[1, 2]) / scale, float(cc)
 
 
 def _strip_feature_translation(
@@ -1479,6 +1495,7 @@ def register_pair_translation(
     *,
     overlap_frac: float | None = None,
     axis: str = "h",
+    quick: bool = False,
 ) -> tuple[float, float, dict]:
     """Estimate (tx, ty) placing ``right``'s origin relative to ``left``'s.
 
@@ -1488,26 +1505,35 @@ def register_pair_translation(
 
     ``axis='h'``: ``right`` is the panel to the right of ``left``.
     ``axis='v'``: ``right`` is the panel below ``left``.
+    ``quick=True``: fewer overlap-frac trials (coarse discovery / probes).
     """
     axis = "v" if axis in ("v", "vertical", "y") else "h"
     if overlap_frac is None:
         overlap_frac = OVERLAP_FRAC_V if axis == "v" else OVERLAP_FRAC
 
-    best: tuple[float, float, dict] | None = None
+    best: tuple | None = None
     # Prefer fractions near the true booklet overlap; wider strips dilute the
     # peak and can lock onto non-overlap structure.
     if axis == "v":
         fracs = [float(overlap_frac)]
-        for f in (0.45, 0.50, 0.55, 0.40, 0.60, 0.35, 0.48, 0.52):
+        extra = (
+            (0.45, 0.55, 0.40, 0.60)
+            if quick
+            else (0.45, 0.50, 0.55, 0.40, 0.60, 0.35, 0.48, 0.52)
+        )
+        for f in extra:
             if all(abs(f - x) > 1e-6 for x in fracs):
                 fracs.append(f)
     else:
         fracs = [float(overlap_frac)]
-        for f in (0.20, 0.22, 0.25, 0.18, 0.30):
+        extra = (0.20, 0.25, 0.30) if quick else (0.20, 0.22, 0.25, 0.18, 0.30)
+        for f in extra:
             if all(abs(f - x) > 1e-6 for x in fracs):
                 fracs.append(f)
 
-    candidates: list[tuple[float, float, dict]] = []
+    # Phase (+ optional SIFT) over frac candidates first; ECC only on the
+    # winner — full-strip ECC dominates wall time at booklet resolution.
+    candidates: list[tuple[float, float, dict, np.ndarray, np.ndarray]] = []
     for frac in fracs:
         left_strip, right_strip, sw, span0 = _overlap_strips(
             left, right, frac, axis=axis
@@ -1515,8 +1541,8 @@ def register_pair_translation(
         h, w = left_strip.shape[:2]
         long_edge = max(h, w)
         scale = 1.0
-        if long_edge > STRIP_COARSE_LONG_EDGE:
-            scale = STRIP_COARSE_LONG_EDGE / float(long_edge)
+        if long_edge > STRIP_COARSE_LONG_EDGE_PHASE:
+            scale = STRIP_COARSE_LONG_EDGE_PHASE / float(long_edge)
 
         dx, dy, resp = _strip_shift_at_scale(
             left_strip, right_strip, scale=scale, blur_sigma=1.5
@@ -1529,12 +1555,6 @@ def register_pair_translation(
                 dx, dy, feat_score = feat
                 resp = max(resp, feat_score)
                 method = "sift-strip"
-
-        # Full-strip ECC refine (translation warp only).
-        dx_e, dy_e, cc = _ecc_translation(left_strip, right_strip, dx, dy)
-        if cc > 0.15:
-            dx, dy = dx_e, dy_e
-            method = method + "+ecc"
 
         # Nominal co-location of strips:
         #   H: right origin at (span0 - sw, 0)
@@ -1552,30 +1572,49 @@ def register_pair_translation(
             "overlap_frac": float(frac),
             "strip_w": int(sw),
             "phase_resp": float(resp),
-            "ecc_cc": float(cc),
+            "ecc_cc": 0.0,
             "method": method,
             "dx_strip": float(dx),
             "dy_strip": float(dy),
             "axis": axis,
+            "_span0": float(span0),
+            "_sw": float(sw),
         }
-        candidates.append((tx, ty, info))
-
-    if not candidates:
-        raise StitchError("Overlap-strip registration failed")
-
-    # Rank by overlap NCC (primary) then phase response. Strip phase alone
-    # can prefer a too-deep vertical frac on soft parchment / photo grids.
-    for tx, ty, info in candidates:
         ncc = _overlap_ncc_score(left, right, tx, ty)
         info["overlap_ncc"] = float(ncc)
-        # Combined score: require real overlap signal; NCC in [-1,1].
-        score = float(ncc) * 2.0 + 0.15 * float(info.get("phase_resp", 0.0))
+        score = float(ncc) * 2.0 + 0.15 * float(resp)
         info["_score"] = score
+        candidates.append((tx, ty, info, left_strip, right_strip))
         if best is None or score > best[2].get("_score", -1e9):
-            best = (tx, ty, info)
+            best = (tx, ty, info, left_strip, right_strip)
+        # Strong lock: no need to hunt more overlap fractions.
+        if float(ncc) >= STRIP_EARLY_NCC and float(resp) >= STRIP_EARLY_PHASE:
+            break
 
-    assert best is not None
-    tx, ty, info = best
+    if not candidates or best is None:
+        raise StitchError("Overlap-strip registration failed")
+
+    tx, ty, info, left_strip, right_strip = best
+    dx, dy = float(info["dx_strip"]), float(info["dy_strip"])
+    dx_e, dy_e, cc = _ecc_translation(left_strip, right_strip, dx, dy)
+    if cc > 0.15:
+        dx, dy = dx_e, dy_e
+        info["method"] = str(info.get("method", "phase")) + "+ecc"
+        info["ecc_cc"] = float(cc)
+        info["dx_strip"] = float(dx)
+        info["dy_strip"] = float(dy)
+        span0 = float(info.pop("_span0"))
+        sw = float(info.pop("_sw"))
+        if axis == "v":
+            tx = -float(dx)
+            ty = float(span0 - sw) - float(dy)
+        else:
+            tx = float(span0 - sw) - float(dx)
+            ty = -float(dy)
+        info["overlap_ncc"] = float(_overlap_ncc_score(left, right, tx, ty))
+    else:
+        info.pop("_span0", None)
+        info.pop("_sw", None)
     info.pop("_score", None)
     if info.get("phase_resp", 0.0) < STRIP_PHASE_MIN_RESP and info.get(
         "ecc_cc", 0.0
@@ -1750,6 +1789,9 @@ def _ecc_strip(
     o = np.asarray(origin, dtype=np.float64)
     cc = 0.0
     for scale, sigma in RIGID_ECC_PYRAMID:
+        # Mid-pyramid already locked: full-res ECC adds little but costs a lot.
+        if scale == 1.0 and float(cc) >= RIGID_ECC_SKIP_FULL_CC:
+            break
         T = cv.GaussianBlur(template, (0, 0), sigma)
         I = cv.GaussianBlur(target, (0, 0), sigma)
         if scale != 1.0:
@@ -2036,7 +2078,12 @@ def stitch_two_planar(
     fallback = rigid.pop("_translation_fallback", None)
     images, masks = place_pair_rigid(left, right, left_mask, A, t)
     residual = overlap_residual(images, masks)
-    if fallback is not None:
+    # Skip the expensive translation A/B when rigid already locks tightly.
+    rigid_tight = (
+        int(residual.get("n", 0)) >= 12
+        and float(residual.get("p90_px", 99.0)) <= 1.0
+    )
+    if fallback is not None and not rigid_tight:
         imgs_t, masks_t = place_pair_rigid(left, right, left_mask, *fallback)
         residual_t = overlap_residual(imgs_t, masks_t)
         rigid["residual_translation"] = residual_t
@@ -2055,10 +2102,12 @@ def stitch_two_planar(
     images, masks, corners = piecewise_align_pair(
         images, masks, corners, axis=axis
     )
-    residual_pw = overlap_residual(images, masks)
-    if residual_pw.get("n", 0) >= 6:
-        reg["residual_piecewise"] = residual_pw
-        reg["residual"] = residual_pw
+    # Re-measure only when piecewise likely moved something (or residual weak).
+    if not rigid_tight or float(residual.get("med_px", 99.0)) > 0.5:
+        residual_pw = overlap_residual(images, masks)
+        if residual_pw.get("n", 0) >= 6:
+            reg["residual_piecewise"] = residual_pw
+            reg["residual"] = residual_pw
 
     images = balance_overlap_gain(images, masks, corners)
     seam_x = -1
@@ -2131,10 +2180,11 @@ def _try_register_pair(
     *,
     axis: str,
     overlap_frac: float | None,
+    quick: bool = False,
 ) -> tuple[float, float, dict] | None:
     try:
         tx, ty, info = register_pair_translation(
-            a, b, overlap_frac=overlap_frac, axis=axis
+            a, b, overlap_frac=overlap_frac, axis=axis, quick=quick
         )
     except StitchError:
         return None
@@ -2163,11 +2213,13 @@ def discover_panel_edges(
     *,
     overlap_frac: float | None = None,
     probe_scale: float = 0.25,
+    refine_full: bool = True,
 ) -> list[dict]:
     """Try H/V strip locks for every ordered pair; return confident edges.
 
-    Coarse discovery runs on downscaled panels (fast), then each surviving
-    edge is re-locked at full resolution so translations stay accurate.
+    Coarse discovery runs on downscaled panels (fast, parallel). Surviving
+    edges are re-locked at full resolution unless ``refine_full=False``
+    (2×2 path only needs topology — ``stitch_grid_2x2`` re-locks pairs).
     """
     n = len(images)
     if n < 2:
@@ -2189,32 +2241,50 @@ def discover_panel_edges(
         small = images
         scale = 1.0
 
+    jobs: list[tuple[int, int, str]] = [
+        (i, j, axis)
+        for i in range(n)
+        for j in range(n)
+        if i != j
+        for axis in ("h", "v")
+    ]
+
+    def _probe(job: tuple[int, int, str]) -> dict | None:
+        i, j, axis = job
+        got = _try_register_pair(
+            small[i],
+            small[j],
+            axis=axis,
+            overlap_frac=overlap_frac if axis == "h" else None,
+            quick=True,
+        )
+        if got is None:
+            return None
+        tx, ty, info = got
+        return {
+            "i": i,
+            "j": j,
+            "tx": float(tx) / scale,
+            "ty": float(ty) / scale,
+            "axis": axis,
+            "score": float(info.get("phase_resp", 0.0)),
+            "registration": info,
+        }
+
     coarse: list[dict] = []
-    for i in range(n):
-        for j in range(n):
-            if i == j:
-                continue
-            for axis in ("h", "v"):
-                got = _try_register_pair(
-                    small[i],
-                    small[j],
-                    axis=axis,
-                    overlap_frac=overlap_frac if axis == "h" else None,
-                )
-                if got is None:
-                    continue
-                tx, ty, info = got
-                coarse.append(
-                    {
-                        "i": i,
-                        "j": j,
-                        "tx": float(tx) / scale,
-                        "ty": float(ty) / scale,
-                        "axis": axis,
-                        "score": float(info.get("phase_resp", 0.0)),
-                        "registration": info,
-                    }
-                )
+    workers = max(1, min(DISCOVER_WORKERS, len(jobs)))
+    if workers == 1 or len(jobs) < 4:
+        for job in jobs:
+            hit = _probe(job)
+            if hit is not None:
+                coarse.append(hit)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_probe, job) for job in jobs]
+            for fut in as_completed(futs):
+                hit = fut.result()
+                if hit is not None:
+                    coarse.append(hit)
 
     if not coarse:
         return []
@@ -2229,34 +2299,40 @@ def discover_panel_edges(
         if prev is None or e["score"] > prev["score"]:
             best[key] = e
 
+    if not refine_full or scale >= 1.0:
+        return list(best.values())
+
     edges: list[dict] = []
-    for e in best.values():
+    refine_jobs = list(best.values())
+
+    def _refine(e: dict) -> dict:
         i, j, axis = int(e["i"]), int(e["j"]), e["axis"]
-        if scale < 1.0:
-            got = _try_register_pair(
-                images[i],
-                images[j],
-                axis=axis,
-                overlap_frac=overlap_frac if axis == "h" else None,
-            )
-            if got is None:
-                # Keep coarse estimate if full-res refine fails (rare).
-                edges.append(e)
-                continue
-            tx, ty, info = got
-            edges.append(
-                {
-                    "i": i,
-                    "j": j,
-                    "tx": float(tx),
-                    "ty": float(ty),
-                    "axis": axis,
-                    "score": float(info.get("phase_resp", 0.0)),
-                    "registration": info,
-                }
-            )
-        else:
-            edges.append(e)
+        got = _try_register_pair(
+            images[i],
+            images[j],
+            axis=axis,
+            overlap_frac=overlap_frac if axis == "h" else None,
+            quick=False,
+        )
+        if got is None:
+            return e
+        tx, ty, info = got
+        return {
+            "i": i,
+            "j": j,
+            "tx": float(tx),
+            "ty": float(ty),
+            "axis": axis,
+            "score": float(info.get("phase_resp", 0.0)),
+            "registration": info,
+        }
+
+    workers = max(1, min(DISCOVER_WORKERS, len(refine_jobs)))
+    if workers == 1 or len(refine_jobs) < 2:
+        edges = [_refine(e) for e in refine_jobs]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            edges = list(pool.map(_refine, refine_jobs))
     return edges
 
 
@@ -2511,24 +2587,25 @@ def stitch_grid_2x2(
     last ±1–3px.
     """
     tl, tr, bl, br = grid
-    top, _top_m, top_meta = stitch_two_planar(
-        images[tl],
-        images[tr],
-        blend_type=blend_type,
-        blend_strength=blend_strength,
-        overlap_frac=overlap_frac,
-        axis="h",
-        allow_rotation=True,
-    )
-    bottom, _bot_m, bot_meta = stitch_two_planar(
-        images[bl],
-        images[br],
-        blend_type=blend_type,
-        blend_strength=blend_strength,
-        overlap_frac=overlap_frac,
-        axis="h",
-        allow_rotation=True,
-    )
+
+    def _row(pair: tuple[int, int]) -> tuple[np.ndarray, np.ndarray, dict]:
+        a, b = pair
+        return stitch_two_planar(
+            images[a],
+            images[b],
+            blend_type=blend_type,
+            blend_strength=blend_strength,
+            overlap_frac=overlap_frac,
+            axis="h",
+            allow_rotation=True,
+        )
+
+    # Top and bottom rows are independent — stitch in parallel.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_top = pool.submit(_row, (tl, tr))
+        fut_bot = pool.submit(_row, (bl, br))
+        top, _top_m, top_meta = fut_top.result()
+        bottom, _bot_m, bot_meta = fut_bot.result()
     # Pad to a common width (rows can differ by a few dozen px after rigid).
     wt, wb = top.shape[1], bottom.shape[1]
     if wt != wb:
@@ -2909,13 +2986,15 @@ def stitch_multi_planar(
             overlap_frac=overlap_frac,
         )
 
-    edges = discover_panel_edges(images, overlap_frac=overlap_frac)
+    # Coarse topology first: 2×2 grids re-lock pairs inside stitch_grid_2x2,
+    # so skipping full-res edge refine + origin polish saves ~1–2 minutes.
+    edges = discover_panel_edges(
+        images, overlap_frac=overlap_frac, refine_full=False
+    )
     origins, used_edges = solve_panel_positions(len(images), edges)
-    origins = refine_origins_against_edges(images, origins, used_edges)
     grid = _classify_2x2_grid(origins)
 
-    # Preferred 2×2 path: rigid H rows + translation-only vertical join.
-    # Fixes booklet re-seat rotation that translation-only ghosts at H seams.
+    # Preferred 2×2 path: rigid H rows + rigid vertical join of composed rows.
     if grid is not None:
         result_u8, mask_u8, meta = stitch_grid_2x2(
             images,
@@ -2936,7 +3015,15 @@ def stitch_multi_planar(
             for e in used_edges
         ]
         meta["origins"] = [(float(x), float(y)) for x, y in origins]
+        meta["discover"] = "coarse-topology"
         return result_u8, mask_u8, meta
+
+    # Non-2×2: upgrade coarse edges to full-res locks, then polish origins.
+    edges = discover_panel_edges(
+        images, overlap_frac=overlap_frac, refine_full=True
+    )
+    origins, used_edges = solve_panel_positions(len(images), edges)
+    origins = refine_origins_against_edges(images, origins, used_edges)
 
     # Bake sub-pixel origins into panel warps; integer corners for compose.
     placed: list[np.ndarray] = []
