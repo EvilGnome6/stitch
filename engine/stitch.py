@@ -2,11 +2,13 @@
 """Planar TIFF stitcher for flatbed CD booklet / digipak scans.
 
 Default path is a constrained overlap-strip planar engine: translation
-lock on the predicted overlap (phase correlation + ECC), then a rigid
-(translation + small bounded rotation) ECC refine on the same strip so
-straight lines stay straight across the join, light overlap gain, and a
-narrow feather at the best-aligned column. No scale, shear or perspective;
-rotation only corrects how the booklet sat on the glass between scans.
+registration on the predicted overlap (phase correlation + ECC), optional
+1D seam polish, light overlap gain, and a narrow mid-overlap feather.
+No rotation or perspective — flatbed panels stay square.
+
+For 3+ panels (e.g. 2×2 booklet grids taller/wider than the glass), the
+engine discovers horizontal *and* vertical adjacencies, solves a global
+translation layout, then composes with mid-overlap feathering.
 
 Legacy OpenCV ``cv.detail`` affine stitcher remains behind
 ``--legacy-opencv-stitcher`` for A/B.
@@ -17,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import cv2 as cv
@@ -31,11 +34,18 @@ COMPOSE_MEGAPIX = -1.0  # full resolution
 OVERLAP_FRAC = 0.30
 OVERLAP_FRAC_MIN = 0.15
 OVERLAP_FRAC_MAX = 0.40
+# Vertical overlaps on multi-pass booklet grids are often ~45–60% of height
+# (artwork taller than the board → two rows of scans).
+OVERLAP_FRAC_V = 0.50
+OVERLAP_FRAC_V_MIN = 0.30
+OVERLAP_FRAC_V_MAX = 0.70
 # Coarse strip registration downscale target (long edge).
 STRIP_COARSE_LONG_EDGE = 900
 STRIP_PHASE_MIN_RESP = 0.08
 STRIP_ECC_ITERATIONS = 80
 STRIP_ECC_EPS = 1e-5
+# Multi-panel graph: keep an edge when phase response clears this floor.
+GRAPH_MIN_RESP = 0.10
 # OpenCV BestOf2NearestMatcher (legacy path only).
 CONF_THRESH = 0.5
 MATCH_CONF = 0.5
@@ -44,26 +54,26 @@ MATCH_FALLBACKS = (
     (0.3, 0.3),
 )
 # Bumped when match/seam defaults change so a stale app Resources engine is obvious.
-ENGINE_REVISION = "2026-11-24-rigid-strip"
+ENGINE_REVISION = "2026-12-06-multipanel-fast"
 # Re-placing the booklet between scans rotates it slightly (seen 0.08–1.1°).
 # Translation alone cannot keep a line straight across the seam then, so the
 # strip refine estimates a rigid motion. Larger angles mean a bad lock.
 RIGID_MAX_ROT_DEG = 2.0
-# Below this end-to-end displacement a rotation is not worth resampling for.
 RIGID_MIN_EFFECT_PX = 0.5
 RIGID_ECC_PYRAMID = ((0.25, 2.0), (0.5, 2.0), (1.0, 1.5))  # (scale, blur sigma)
-RIGID_ECC_ITERATIONS = 200
-RIGID_ECC_EPS = 1e-7
+RIGID_ECC_ITERATIONS = 80
+RIGID_ECC_EPS = 1e-6
+RIGID_ECC_SKIP_FULL_CC = 0.995  # skip 1.0× level when mid pyramid already locks
 RIGID_STRIP_MARGIN = 64  # px kept off strip borders (rotation swings ends)
 RIGID_MAX_SHIFT_PX = 40.0  # refine may not move the lock further than this
-# The right panel keeps its scan geometry; earlier panels rotate onto it.
-# Matches ICE's planar output on booklet pairs (A/B flips line up).
-# Overlay residual: local phase+ECC shifts on a patch grid across the strip.
 RESIDUAL_PATCH = 256
-RESIDUAL_STEP_Y = 150
-RESIDUAL_COLS = 6
-# Seam column search window (fraction of overlap width, centred).
+RESIDUAL_STEP_Y = 220
+RESIDUAL_COLS = 4
 SEAM_SEARCH_FRAC = 0.6
+# Stop trying more overlap fracs once NCC + phase are this strong.
+STRIP_EARLY_NCC = 0.78
+STRIP_EARLY_PHASE = 0.40
+STRIP_COARSE_LONG_EDGE_PHASE = 720  # phase probe; ECC still uses STRIP_COARSE_LONG_EDGE
 # Frequency-split: wide LF feather hides seams/tone jumps; hard HF keeps screen.
 BLEND_STRENGTH = 5
 # "seam"=narrow mid-overlap feather (ICE-like); "no"=hard paste; also freq/feather/multiband.
@@ -80,19 +90,21 @@ REFINE_MIN_ROT_DEG = 0.004  # legacy opencv path only
 REFINE_MAX_ROT_DEG = 0.15  # legacy opencv path only
 REFINE_SEAM_BAND = 70  # probe-px half-width around mid-overlap seam
 REFINE_MIN_RESP = 0.15  # phaseCorrelate response floor per band
-# Legacy path only: 1D dx(y)/dy(y) remap of the right panel near the seam.
-# It fades out across the overlap, so it bends lines that cross the strip;
-# the default path corrects the underlying rotation instead.
-PIECEWISE_MAX_PASSES = 3
+# After global translation, residual dy(y) along the seam is still ±1–3px on
+# soft/halftone booklets. A 1D remap of the right panel removes most of it
+# without introducing panel rotation.
+PIECEWISE_MAX_PASSES = 2
 PIECEWISE_STRIP = 90
-PIECEWISE_STEP = 30
+PIECEWISE_STEP = 48
 PIECEWISE_HALF = 70
 PIECEWISE_MIN_RESP = 0.08
-PIECEWISE_CONVERGE_PX = 0.10
+PIECEWISE_CONVERGE_PX = 0.12
 # Prefer LF blur over DoG/high-pass: the ~6px halftone screen creates
 # false phaseCorrelate peaks that can "converge" on the wrong period.
 PIECEWISE_LF_SIGMA = 2.5
 PIECEWISE_SMOOTH_SIGMA = 30.0
+# Parallel coarse pair probes during multi-panel discovery.
+DISCOVER_WORKERS = 4
 
 
 class StitchError(Exception):
@@ -612,31 +624,161 @@ def _piecewise_shift_profile(
     return ys_a[keep], dxs_a[keep], dys_a[keep]
 
 
+def _piecewise_shift_profile_hseam(
+    gray0: np.ndarray,
+    gray1: np.ndarray,
+    overlap: np.ndarray,
+    seam_y: int,
+    *,
+    strip: int = PIECEWISE_STRIP,
+    step: int = PIECEWISE_STEP,
+    half: int = PIECEWISE_HALF,
+    min_resp: float = PIECEWISE_MIN_RESP,
+    lf_sigma: float = PIECEWISE_LF_SIGMA,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Robust (x, dx, dy) samples along a horizontal seam (vertical adjacency)."""
+    W = gray0.shape[1]
+    h0 = cv.GaussianBlur(gray0.astype(np.float32), (0, 0), lf_sigma)
+    h1 = cv.GaussianBlur(gray1.astype(np.float32), (0, 0), lf_sigma)
+    xs: list[float] = []
+    dxs: list[float] = []
+    dys: list[float] = []
+    for xc in range(strip, W - strip, step):
+        x0, x1 = xc - strip // 2, xc + strip // 2
+        y0, y1 = seam_y - half, seam_y + half
+        if y0 < 0 or y1 > gray0.shape[0]:
+            continue
+        mm = overlap[y0:y1, x0:x1]
+        if float(mm.mean()) < 0.9:
+            continue
+        a = h0[y0:y1, x0:x1].copy()
+        b = h1[y0:y1, x0:x1].copy()
+        a[~mm] = 0
+        b[~mm] = 0
+        win = np.hanning(a.shape[0])[:, None] * np.hanning(a.shape[1])[None, :]
+        shift, resp = cv.phaseCorrelate(a * win, b * win)
+        if resp < min_resp:
+            continue
+        xs.append(float(xc))
+        dxs.append(float(shift[0]))
+        dys.append(float(shift[1]))
+    if len(xs) < 8:
+        return (
+            np.asarray(xs, dtype=np.float64),
+            np.asarray(dxs, dtype=np.float64),
+            np.asarray(dys, dtype=np.float64),
+        )
+    xs_a = np.asarray(xs, dtype=np.float64)
+    dxs_a = np.asarray(dxs, dtype=np.float64)
+    dys_a = np.asarray(dys, dtype=np.float64)
+    med_x = float(np.median(dxs_a))
+    mad_x = float(np.median(np.abs(dxs_a - med_x))) + 1e-6
+    med_y = float(np.median(dys_a))
+    keep = (np.abs(dxs_a - med_x) < 4.0 * 1.4826 * mad_x) & (
+        np.abs(dys_a - med_y) < 5.0
+    )
+    return xs_a[keep], dxs_a[keep], dys_a[keep]
+
+
 def piecewise_align_pair(
     images: list[np.ndarray],
     masks: list[np.ndarray],
     corners: list[tuple[int, int]],
     *,
     max_passes: int = PIECEWISE_MAX_PASSES,
+    axis: str = "h",
 ) -> tuple[list[np.ndarray], list[np.ndarray], list[tuple[int, int]]]:
-    """Remap the right panel so overlap content tracks the left along the seam.
+    """Remap the second panel so overlap content tracks the first along the seam.
 
-    Global affine (BA + content refine) still leaves a slowly varying ±1–3px
-    residual on soft/halftone booklet scans. Measuring that residual with
-    low-pass phase correlation (avoids ~6px screen-period aliases) and
-    applying a smooth 1D remap of the right panel matches ICE much more
-    closely. Returns full-canvas images/masks with shared origin corners.
+    Global rigid still leaves a slowly varying ±1–3px residual on soft/halftone
+    booklet scans. Measuring that residual with low-pass phase correlation
+    (avoids ~6px screen-period aliases) and applying a smooth 1D remap of the
+    moving panel matches ICE much more closely. ``axis='h'`` = vertical seam
+    (profile vs y); ``axis='v'`` = horizontal seam (profile vs x).
     """
     if len(images) != 2:
         return images, masks, corners
 
+    axis = "v" if axis in ("v", "vertical", "y") else "h"
     cans, mcans, x0, y0, W, H = _pair_to_canvas(images, masks, corners)
+
+    if axis == "v":
+        oy0, oy1, mid = _overlap_mid_y(mcans)
+        if mid < 0:
+            return images, masks, corners
+        order = sorted(range(2), key=lambda i: corners[i][1])
+        a_i, b_i = order[0], order[1]
+        if corners[0] == corners[1]:
+            a_i, b_i = 0, 1
+            mid_row = H // 2
+            if int((mcans[1][:mid_row] > 0).sum()) > int(
+                (mcans[0][:mid_row] > 0).sum()
+            ):
+                a_i, b_i = 1, 0
+        g_fixed = cv.cvtColor(cans[a_i], cv.COLOR_BGR2GRAY)
+        moving = cans[b_i]
+        moving_m = mcans[b_i]
+        fade = ((mcans[0] > 0) & (mcans[1] > 0)).astype(np.float32)
+        fade = cv.GaussianBlur(fade, (0, 0), 12)
+        band = np.zeros(H, dtype=np.float32)
+        half_band = max(180, (oy1 - oy0) // 2)
+        band[max(0, mid - half_band) : min(H, mid + half_band)] = 1.0
+        band = cv.GaussianBlur(band.reshape(-1, 1), (0, 0), 50).ravel()
+        fade = fade * band.reshape(-1, 1)
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        for _ in range(max_passes):
+            g_moving = cv.cvtColor(moving, cv.COLOR_BGR2GRAY)
+            ov = (mcans[a_i] > 0) & (moving_m > 0)
+            xs, dxs, dys = _piecewise_shift_profile_hseam(
+                g_fixed, g_moving, ov, mid
+            )
+            if len(xs) < 8:
+                break
+            mean_abs = float(np.mean(np.abs(dys)) + np.mean(np.abs(dxs)))
+            if mean_abs < PIECEWISE_CONVERGE_PX * 2.0:
+                break
+            xs_ext = np.concatenate([[0.0], xs, [float(W - 1)]])
+            dy_col = np.interp(
+                np.arange(W), xs_ext, np.concatenate([[dys[0]], dys, [dys[-1]]])
+            ).astype(np.float32)
+            dx_col = np.interp(
+                np.arange(W), xs_ext, np.concatenate([[dxs[0]], dxs, [dxs[-1]]])
+            ).astype(np.float32)
+            dy_col = cv.GaussianBlur(
+                dy_col.reshape(1, -1), (0, 0), PIECEWISE_SMOOTH_SIGMA
+            ).ravel()
+            dx_col = cv.GaussianBlur(
+                dx_col.reshape(1, -1), (0, 0), PIECEWISE_SMOOTH_SIGMA
+            ).ravel()
+            map_x = xx + dx_col.reshape(1, -1) * fade
+            map_y = yy + dy_col.reshape(1, -1) * fade
+            moving = cv.remap(
+                moving, map_x, map_y, cv.INTER_CUBIC, borderMode=cv.BORDER_REFLECT
+            )
+            moving_m = cv.remap(
+                moving_m,
+                map_x,
+                map_y,
+                cv.INTER_NEAREST,
+                borderMode=cv.BORDER_CONSTANT,
+            )
+        cans[b_i] = moving
+        mcans[b_i] = moving_m
+        return cans, mcans, [(x0, y0), (x0, y0)]
+
     ox0, ox1, mid = _overlap_mid_x(mcans)
     if mid < 0:
         return images, masks, corners
 
     order = sorted(range(2), key=lambda i: corners[i][0])
     left_i, right_i = order[0], order[1]
+    if corners[0] == corners[1]:
+        left_i, right_i = 0, 1
+        mid_col = W // 2
+        if int((mcans[1][:, :mid_col] > 0).sum()) > int(
+            (mcans[0][:, :mid_col] > 0).sum()
+        ):
+            left_i, right_i = 1, 0
     g_left = cv.cvtColor(cans[left_i], cv.COLOR_BGR2GRAY)
     right = cans[right_i]
     right_m = mcans[right_i]
@@ -689,19 +831,88 @@ def piecewise_align_pair(
     return cans, mcans, new_corners
 
 
+def _overlap_mid_y(mcans: list[np.ndarray]) -> tuple[int, int, int]:
+    ov = (mcans[0] > 0) & (mcans[1] > 0)
+    if not np.any(ov):
+        return -1, -1, -1
+    ys = np.where(ov.any(axis=1))[0]
+    oy0, oy1 = int(ys.min()), int(ys.max())
+    return oy0, oy1, int((oy0 + oy1) // 2)
+
+
 def compose_seam_feather(
     images: list[np.ndarray],
     masks: list[np.ndarray],
     corners: list[tuple[int, int]],
     *,
     feather_px: float = SEAM_FEATHER_PX,
+    axis: str = "h",
     seam_x: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Vertical cut (mid-overlap unless ``seam_x``) with a narrow smoothstep feather."""
+    """Mid-overlap cut with a narrow smoothstep feather (ICE-like).
+
+    ``axis='h'``: vertical cut (left | right). ``axis='v'``: horizontal cut
+    (upper / lower). For 3+ panels, falls through to distance-feather compose.
+    Pass ``seam_x`` to force the vertical cut column (rigid H path).
+    """
+    if len(images) > 2:
+        return compose_multi_feather(
+            images, masks, corners, feather_px=feather_px
+        )
     if len(images) != 2:
         return compose_hard_paste(images, masks, corners)
 
+    axis = "v" if axis in ("v", "vertical", "y") else "h"
     cans, mcans, _x0, _y0, W, H = _pair_to_canvas(images, masks, corners)
+    if axis == "v":
+        oy0, oy1, mid = _overlap_mid_y(mcans)
+        if mid < 0:
+            return compose_hard_paste(images, masks, corners)
+        order = sorted(range(2), key=lambda i: corners[i][1])
+        a_i, b_i = order[0], order[1]
+        if corners[0] == corners[1]:
+            a_i, b_i = 0, 1
+            mid_row = H // 2
+            if int((mcans[1][:mid_row] > 0).sum()) > int(
+                (mcans[0][:mid_row] > 0).sum()
+            ):
+                a_i, b_i = 1, 0
+        cov_a = mcans[a_i] > 0
+        cov_b = mcans[b_i] > 0
+        half = max(int(round(feather_px)), 1)
+        w_a = np.zeros((H, W), dtype=np.float32)
+        w_b = np.zeros((H, W), dtype=np.float32)
+        w_a[cov_a & ~cov_b] = 1.0
+        w_b[cov_b & ~cov_a] = 1.0
+        both = cov_a & cov_b
+        if np.any(both):
+            ys = np.arange(H, dtype=np.float32)
+            t = np.clip((ys - (mid - half)) / max(2 * half, 1), 0.0, 1.0)
+            t = t * t * (3.0 - 2.0 * t)
+            for y in range(max(0, mid - half), min(H, mid + half + 1)):
+                row = both[y, :]
+                if not np.any(row):
+                    continue
+                w_a[y, row] = float(1.0 - t[y])
+                w_b[y, row] = float(t[y])
+            upper_band = both.copy()
+            upper_band[mid - half :, :] = False
+            lower_band = both.copy()
+            lower_band[: mid + half + 1, :] = False
+            w_a[upper_band] = 1.0
+            w_b[upper_band] = 0.0
+            w_a[lower_band] = 0.0
+            w_b[lower_band] = 1.0
+        s = np.maximum(w_a + w_b, 1e-6)
+        w_a /= s
+        w_b /= s
+        out = (
+            cans[a_i].astype(np.float32) * w_a[..., None]
+            + cans[b_i].astype(np.float32) * w_b[..., None]
+        )
+        out_mask = ((cov_a | cov_b).astype(np.uint8)) * 255
+        return np.clip(out, 0, 255).astype(np.uint8), out_mask
+
     ox0, ox1, mid = _overlap_mid_x(mcans)
     if mid < 0:
         return compose_hard_paste(images, masks, corners)
@@ -710,7 +921,8 @@ def compose_seam_feather(
 
     order = sorted(range(2), key=lambda i: corners[i][0])
     left_i, right_i = order[0], order[1]
-    # If both corners are identical (post piecewise canvas), fall back to mask extent.
+    # If both corners are identical (post piecewise / rigid canvas), fall back
+    # to mask extent.
     if corners[0] == corners[1]:
         left_i, right_i = 0, 1
         # Prefer the panel that covers more of the left half as "left".
@@ -759,6 +971,79 @@ def compose_seam_feather(
         + cans[right_i].astype(np.float32) * w_r[..., None]
     )
     out_mask = ((cov_l | cov_r).astype(np.uint8)) * 255
+    return np.clip(out, 0, 255).astype(np.uint8), out_mask
+
+
+def compose_multi_feather(
+    images: list[np.ndarray],
+    masks: list[np.ndarray],
+    corners: list[tuple[int, int]],
+    *,
+    feather_px: float = SEAM_FEATHER_PX,
+) -> tuple[np.ndarray, np.ndarray]:
+    """N-panel compose: distance-to-border feather (voronoi-ish soft joins).
+
+    Weight of each panel is how far a covered pixel sits from that panel's
+    mask border (capped). In overlaps the seam falls near the mid-overlap
+    where distances cross — same idea as ICE planar feathering, without
+    collapsing deep 2×2 overlaps to black (distance-to-exclusive did).
+    """
+    if len(images) == 0:
+        raise StitchError("No images to compose")
+    if len(images) == 1:
+        m = masks[0]
+        if m is None:
+            m = 255 * np.ones(images[0].shape[:2], dtype=np.uint8)
+        return images[0], m
+    if len(images) == 2:
+        # Prefer axis from corner layout.
+        dx = abs(float(corners[1][0]) - float(corners[0][0]))
+        dy = abs(float(corners[1][1]) - float(corners[0][1]))
+        axis = "v" if dy > dx else "h"
+        return compose_seam_feather(
+            images, masks, corners, feather_px=feather_px, axis=axis
+        )
+
+    cans, mcans, _x0, _y0, W, H = _pair_to_canvas(images, masks, corners)
+    n = len(cans)
+    cov = [(m > 0) for m in mcans]
+    cover_count = np.zeros((H, W), dtype=np.int16)
+    for c in cov:
+        cover_count += c.astype(np.int16)
+
+    cap = max(float(feather_px), 1.0)
+    # Slightly wider cap so 2×2 deep overlaps still have meaningful weights.
+    cap = max(cap, 48.0)
+    weights = []
+    for c in cov:
+        if not np.any(c):
+            weights.append(np.zeros((H, W), dtype=np.float32))
+            continue
+        dist = cv.distanceTransform(c.astype(np.uint8), cv.DIST_L2, 5)
+        w = np.minimum(dist, cap).astype(np.float32)
+        # Ensure exclusive pixels keep a solid vote even at the border.
+        exclusive = c & (cover_count == 1)
+        w[exclusive] = cap
+        w[~c] = 0.0
+        weights.append(w)
+
+    stack = np.stack(weights, axis=0)
+    denom = stack.sum(axis=0)
+    out = np.zeros((H, W, 3), dtype=np.float32)
+    covered = cover_count > 0
+    safe = np.maximum(denom, 1e-6)
+    for i in range(n):
+        wi = (stack[i] / safe).astype(np.float32)
+        out += cans[i].astype(np.float32) * wi[..., None]
+    # Pixels with coverage but zero weight sum (degenerate) — hard paste first panel.
+    degenerate = covered & (denom < 1e-6)
+    if np.any(degenerate):
+        for i in range(n):
+            take = degenerate & cov[i]
+            if np.any(take):
+                out[take] = cans[i][take]
+                degenerate[take] = False
+    out_mask = covered.astype(np.uint8) * 255
     return np.clip(out, 0, 255).astype(np.uint8), out_mask
 
 
@@ -974,10 +1259,30 @@ def _overlap_strips(
     left: np.ndarray,
     right: np.ndarray,
     frac: float = OVERLAP_FRAC,
+    *,
+    axis: str = "h",
 ) -> tuple[np.ndarray, np.ndarray, int, int]:
-    """Right strip of left panel + left strip of right panel (same width)."""
+    """Predicted overlap strips for horizontal or vertical adjacency.
+
+    Horizontal (``axis='h'``): right strip of ``left`` + left strip of ``right``.
+    Vertical (``axis='v'``): bottom strip of ``left`` (upper) + top strip of
+    ``right`` (lower). Returns ``(strip_a, strip_b, strip_extent, span0)``
+    where ``span0`` is the width (H) or height (V) of the first panel — used
+    to convert strip-local shift into panel-origin translation.
+    """
     h0, w0 = left.shape[:2]
     h1, w1 = right.shape[:2]
+    if axis == "v":
+        frac = float(np.clip(frac, OVERLAP_FRAC_V_MIN, OVERLAP_FRAC_V_MAX))
+        sh = int(round(min(h0, h1) * frac))
+        sh = max(sh, 64)
+        sh = min(sh, h0 - 8, h1 - 8)
+        w = min(w0, w1)
+        # Left-align; flatbed booklet panels are usually same width.
+        upper_strip = left[h0 - sh : h0, :w]
+        lower_strip = right[:sh, :w]
+        return upper_strip, lower_strip, sh, h0
+
     frac = float(np.clip(frac, OVERLAP_FRAC_MIN, OVERLAP_FRAC_MAX))
     sw = int(round(min(w0, w1) * frac))
     sw = max(sw, 64)
@@ -1026,9 +1331,17 @@ def _ecc_translation(
     # Mild blur stabilizes ECC on screened print.
     a = cv.GaussianBlur(a, (0, 0), 1.0)
     b = cv.GaussianBlur(b, (0, 0), 1.0)
+    long_edge = max(a.shape[0], a.shape[1])
+    scale = 1.0
+    if long_edge > STRIP_COARSE_LONG_EDGE:
+        scale = STRIP_COARSE_LONG_EDGE / float(long_edge)
+        a = cv.resize(a, None, fx=scale, fy=scale, interpolation=cv.INTER_AREA)
+        b = cv.resize(b, None, fx=scale, fy=scale, interpolation=cv.INTER_AREA)
     a8 = np.clip(a, 0, 255).astype(np.uint8)
     b8 = np.clip(b, 0, 255).astype(np.uint8)
-    warp = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy]], dtype=np.float32)
+    warp = np.array(
+        [[1.0, 0.0, dx * scale], [0.0, 1.0, dy * scale]], dtype=np.float32
+    )
     criteria = (
         cv.TERM_CRITERIA_EPS | cv.TERM_CRITERIA_COUNT,
         STRIP_ECC_ITERATIONS,
@@ -1046,7 +1359,7 @@ def _ecc_translation(
         )
     except cv.error:
         return dx, dy, 0.0
-    return float(warp[0, 2]), float(warp[1, 2]), float(cc)
+    return float(warp[0, 2]) / scale, float(warp[1, 2]) / scale, float(cc)
 
 
 def _strip_feature_translation(
@@ -1121,33 +1434,115 @@ def _strip_shift_at_scale(
     return dx_s / scale, dy_s / scale, resp
 
 
+def _overlap_ncc_score(
+    left: np.ndarray,
+    right: np.ndarray,
+    tx: float,
+    ty: float,
+    *,
+    probe_long_edge: int = 900,
+) -> float:
+    """Normalized cross-corr of the overlap after placing ``right`` at (tx, ty)."""
+    h0, w0 = left.shape[:2]
+    h1, w1 = right.shape[:2]
+    # Overlap bbox in left's coordinate system.
+    x0 = max(0, int(np.floor(tx)))
+    y0 = max(0, int(np.floor(ty)))
+    x1 = min(w0, int(np.ceil(tx + w1)))
+    y1 = min(h0, int(np.ceil(ty + h1)))
+    if x1 - x0 < 64 or y1 - y0 < 64:
+        return -1.0
+    # Map overlap back into right.
+    rx0 = x0 - tx
+    ry0 = y0 - ty
+    # Downscale for speed.
+    ow, oh = x1 - x0, y1 - y0
+    long_edge = max(ow, oh)
+    scale = 1.0
+    if long_edge > probe_long_edge:
+        scale = probe_long_edge / float(long_edge)
+    a = left[y0:y1, x0:x1]
+    # Sample right with subpixel via warp of the ROI size.
+    M = np.array([[1.0, 0.0, rx0], [0.0, 1.0, ry0]], dtype=np.float32)
+    b = cv.warpAffine(
+        right,
+        M,
+        (ow, oh),
+        flags=cv.INTER_LINEAR,
+        borderMode=cv.BORDER_CONSTANT,
+        borderValue=0,
+    )
+    if scale < 1.0:
+        a = cv.resize(a, dsize=None, fx=scale, fy=scale, interpolation=cv.INTER_AREA)
+        b = cv.resize(b, dsize=None, fx=scale, fy=scale, interpolation=cv.INTER_AREA)
+    ga = _gray32(a)
+    gb = _gray32(b)
+    # Ignore near-black scanner bed so empty margins don't inflate scores.
+    keep = (ga > 12) & (gb > 12)
+    if int(keep.sum()) < 2048:
+        return -1.0
+    ga = ga[keep]
+    gb = gb[keep]
+    ga = ga - float(ga.mean())
+    gb = gb - float(gb.mean())
+    denom = float(np.sqrt((ga * ga).sum() * (gb * gb).sum())) + 1e-6
+    return float((ga * gb).sum() / denom)
+
+
 def register_pair_translation(
     left: np.ndarray,
     right: np.ndarray,
     *,
-    overlap_frac: float = OVERLAP_FRAC,
+    overlap_frac: float | None = None,
+    axis: str = "h",
+    quick: bool = False,
 ) -> tuple[float, float, dict]:
-    """Estimate (tx, ty) placing right's origin relative to left's origin.
+    """Estimate (tx, ty) placing ``right``'s origin relative to ``left``'s.
 
     Translation only — no rotation / scale / perspective. Uses predicted
     overlap strips: phase correlation → ECC translation, with strip-local
     SIFT as a bootstrap when phase response is weak.
-    """
-    best: tuple[float, float, dict] | None = None
-    # Prefer fractions near the true booklet overlap (~15–25%); wider strips
-    # dilute the peak and can lock onto non-overlap structure.
-    fracs = [overlap_frac]
-    for f in (0.20, 0.22, 0.25, 0.18, 0.30):
-        if all(abs(f - x) > 1e-6 for x in fracs):
-            fracs.append(f)
 
+    ``axis='h'``: ``right`` is the panel to the right of ``left``.
+    ``axis='v'``: ``right`` is the panel below ``left``.
+    ``quick=True``: fewer overlap-frac trials (coarse discovery / probes).
+    """
+    axis = "v" if axis in ("v", "vertical", "y") else "h"
+    if overlap_frac is None:
+        overlap_frac = OVERLAP_FRAC_V if axis == "v" else OVERLAP_FRAC
+
+    best: tuple | None = None
+    # Prefer fractions near the true booklet overlap; wider strips dilute the
+    # peak and can lock onto non-overlap structure.
+    if axis == "v":
+        fracs = [float(overlap_frac)]
+        extra = (
+            (0.45, 0.55, 0.40, 0.60)
+            if quick
+            else (0.45, 0.50, 0.55, 0.40, 0.60, 0.35, 0.48, 0.52)
+        )
+        for f in extra:
+            if all(abs(f - x) > 1e-6 for x in fracs):
+                fracs.append(f)
+    else:
+        fracs = [float(overlap_frac)]
+        extra = (0.20, 0.25, 0.30) if quick else (0.20, 0.22, 0.25, 0.18, 0.30)
+        for f in extra:
+            if all(abs(f - x) > 1e-6 for x in fracs):
+                fracs.append(f)
+
+    # Phase (+ optional SIFT) over frac candidates first; ECC only on the
+    # winner — full-strip ECC dominates wall time at booklet resolution.
+    candidates: list[tuple[float, float, dict, np.ndarray, np.ndarray]] = []
     for frac in fracs:
-        left_strip, right_strip, sw, w0 = _overlap_strips(left, right, frac)
+        left_strip, right_strip, sw, span0 = _overlap_strips(
+            left, right, frac, axis=axis
+        )
         h, w = left_strip.shape[:2]
         long_edge = max(h, w)
         scale = 1.0
-        if long_edge > STRIP_COARSE_LONG_EDGE:
-            scale = STRIP_COARSE_LONG_EDGE / float(long_edge)
+        if long_edge > STRIP_COARSE_LONG_EDGE_PHASE:
+            scale = STRIP_COARSE_LONG_EDGE_PHASE / float(long_edge)
 
         dx, dy, resp = _strip_shift_at_scale(
             left_strip, right_strip, scale=scale, blur_sigma=1.5
@@ -1161,47 +1556,195 @@ def register_pair_translation(
                 resp = max(resp, feat_score)
                 method = "sift-strip"
 
-        # Full-strip ECC refine (translation warp only).
-        dx_e, dy_e, cc = _ecc_translation(left_strip, right_strip, dx, dy)
-        if cc > 0.15:
-            dx, dy = dx_e, dy_e
-            method = method + "+ecc"
-
-        # Nominal co-location of strips: right origin at (w0 - sw, 0).
-        # phaseCorrelate(left, right) / ECC warp encode the shift that
-        # warpAffine would apply to *sample* the right strip (dst=src(x+d)),
-        # which moves content by -d. Panel corner placement must therefore
-        # use the opposite sign so content moves into alignment.
-        tx = float(w0 - sw) - float(dx)
-        ty = -float(dy)
+        # Nominal co-location of strips:
+        #   H: right origin at (span0 - sw, 0)
+        #   V: lower origin at (0, span0 - sw)
+        # phaseCorrelate / ECC warp encode the sampling shift (dst=src(x+d)),
+        # which moves content by -d. Panel corner placement uses the opposite
+        # sign so content moves into alignment.
+        if axis == "v":
+            tx = -float(dx)
+            ty = float(span0 - sw) - float(dy)
+        else:
+            tx = float(span0 - sw) - float(dx)
+            ty = -float(dy)
         info = {
             "overlap_frac": float(frac),
             "strip_w": int(sw),
             "phase_resp": float(resp),
-            "ecc_cc": float(cc),
+            "ecc_cc": 0.0,
             "method": method,
             "dx_strip": float(dx),
             "dy_strip": float(dy),
+            "axis": axis,
+            "_span0": float(span0),
+            "_sw": float(sw),
         }
-        # Score by phase response only — ECC cc stays high even on bad fracs.
-        score = float(resp)
-        if best is None or score > best[2].get("_score", -1.0):
-            info["_score"] = score
-            best = (tx, ty, info)
+        ncc = _overlap_ncc_score(left, right, tx, ty)
+        info["overlap_ncc"] = float(ncc)
+        score = float(ncc) * 2.0 + 0.15 * float(resp)
+        info["_score"] = score
+        candidates.append((tx, ty, info, left_strip, right_strip))
+        if best is None or score > best[2].get("_score", -1e9):
+            best = (tx, ty, info, left_strip, right_strip)
+        # Strong lock: no need to hunt more overlap fractions.
+        if float(ncc) >= STRIP_EARLY_NCC and float(resp) >= STRIP_EARLY_PHASE:
+            break
 
-    if best is None:
+    if not candidates or best is None:
         raise StitchError("Overlap-strip registration failed")
-    tx, ty, info = best
+
+    tx, ty, info, left_strip, right_strip = best
+    dx, dy = float(info["dx_strip"]), float(info["dy_strip"])
+    dx_e, dy_e, cc = _ecc_translation(left_strip, right_strip, dx, dy)
+    if cc > 0.15:
+        dx, dy = dx_e, dy_e
+        info["method"] = str(info.get("method", "phase")) + "+ecc"
+        info["ecc_cc"] = float(cc)
+        info["dx_strip"] = float(dx)
+        info["dy_strip"] = float(dy)
+        span0 = float(info.pop("_span0"))
+        sw = float(info.pop("_sw"))
+        if axis == "v":
+            tx = -float(dx)
+            ty = float(span0 - sw) - float(dy)
+        else:
+            tx = float(span0 - sw) - float(dx)
+            ty = -float(dy)
+        info["overlap_ncc"] = float(_overlap_ncc_score(left, right, tx, ty))
+    else:
+        info.pop("_span0", None)
+        info.pop("_sw", None)
     info.pop("_score", None)
     if info.get("phase_resp", 0.0) < STRIP_PHASE_MIN_RESP and info.get(
         "ecc_cc", 0.0
-    ) < 0.15:
+    ) < 0.15 and float(info.get("overlap_ncc", -1.0)) < 0.15:
+        kind = "vertical" if axis == "v" else "horizontal"
         raise StitchError(
             "Could not lock overlap strip (weak phase/ECC). "
-            "Need a clearer horizontal overlap with distinctive features "
+            f"Need a clearer {kind} overlap with distinctive features "
             f"[engine {ENGINE_REVISION}]"
         )
     return tx, ty, info
+
+
+def _robust_band_shift(
+    gray_cans: list[np.ndarray],
+    mask_cans: list[np.ndarray],
+    seam_x: int,
+    *,
+    min_resp: float = 0.10,
+    lf_sigma: float = 2.5,
+) -> tuple[float, float, int] | None:
+    """Median (dx, dy) near the seam with LF blur + outlier rejection."""
+    if seam_x < 0:
+        return None
+    g0 = cv.GaussianBlur(gray_cans[0], (0, 0), lf_sigma)
+    g1 = cv.GaussianBlur(gray_cans[1], (0, 0), lf_sigma)
+    samples = _overlap_band_shifts(
+        [g0, g1], mask_cans, seam_x, min_resp=min_resp
+    )
+    if len(samples) < 4:
+        return None
+    dxs = np.asarray([s[1] for s in samples], dtype=np.float64)
+    dys = np.asarray([s[2] for s in samples], dtype=np.float64)
+    med_x = float(np.median(dxs))
+    med_y = float(np.median(dys))
+    mad_x = float(np.median(np.abs(dxs - med_x))) + 1e-6
+    mad_y = float(np.median(np.abs(dys - med_y))) + 1e-6
+    keep = (np.abs(dxs - med_x) < 4.0 * 1.4826 * mad_x) & (
+        np.abs(dys - med_y) < 4.0 * 1.4826 * mad_y
+    )
+    if int(keep.sum()) < 3:
+        return med_x, med_y, len(samples)
+    return (
+        float(np.median(dxs[keep])),
+        float(np.median(dys[keep])),
+        int(keep.sum()),
+    )
+
+
+def refine_pair_translation(
+    images: list[np.ndarray],
+    masks: list[np.ndarray],
+    corners: list[tuple[float, float]],
+    *,
+    max_passes: int = REFINE_MAX_PASSES,
+) -> tuple[list[np.ndarray], list[np.ndarray], list[tuple[float, float]]]:
+    """Nudge the right panel by a robust (dx, dy) from mid-overlap phaseCorr.
+
+    Translation only — no rotation. Operates on already-placed panels.
+    Corners may be fractional (sub-pixel placement via warp in compose).
+    """
+    if len(images) != 2:
+        return images, masks, corners
+
+    corners_f: list[tuple[float, float]] = [
+        (float(c[0]), float(c[1])) for c in corners
+    ]
+    order = sorted(range(2), key=lambda i: corners_f[i][0])
+    right_i = order[1]
+
+    for _ in range(max_passes):
+        # Integer paste for measurement; sub-pixel kept in corners_f.
+        corners_i = [(int(round(c[0])), int(round(c[1]))) for c in corners_f]
+        cans, mcans, _x0, _y0, _W, _H = _pair_to_canvas(
+            images, masks, corners_i
+        )
+        _ox0, _ox1, mid = _overlap_mid_x(mcans)
+        if mid < 0:
+            break
+        gray_cans = [
+            cv.cvtColor(c, cv.COLOR_BGR2GRAY).astype(np.float32) for c in cans
+        ]
+        mask_bins = [(m > 0).astype(np.uint8) for m in mcans]
+        got = _robust_band_shift(gray_cans, mask_bins, mid)
+        if got is None:
+            break
+        dtx, dty, n = got
+        if n < 4:
+            break
+        if abs(dtx) < REFINE_MIN_ABS_PX and abs(dty) < REFINE_MIN_ABS_PX:
+            break
+        if abs(dtx) > REFINE_MAX_ABS_PX or abs(dty) > REFINE_MAX_ABS_PX:
+            break
+        # phaseCorrelate(left, right) shift uses warpAffine sampling sense;
+        # move the right panel corner by the opposite translation.
+        cx, cy = corners_f[right_i]
+        corners_f[right_i] = (cx - dtx, cy - dty)
+    return images, masks, corners_f
+
+
+def balance_overlap_gain(
+    images: list[np.ndarray],
+    masks: list[np.ndarray],
+    corners: list[tuple[int, int]],
+) -> list[np.ndarray]:
+    """Match right-panel mean RGB to left in the overlap (light color balance)."""
+    if len(images) != 2:
+        return images
+    cans, mcans, _x0, _y0, _W, _H = _pair_to_canvas(images, masks, corners)
+    ov = (mcans[0] > 0) & (mcans[1] > 0)
+    if not np.any(ov) or int(ov.sum()) < 1024:
+        return images
+    order = sorted(range(2), key=lambda i: corners[i][0])
+    left_i, right_i = order[0], order[1]
+    if corners[0] == corners[1]:
+        left_i, right_i = 0, 1
+    gains = []
+    for c in range(3):
+        m0 = float(cans[left_i][:, :, c][ov].mean())
+        m1 = float(cans[right_i][:, :, c][ov].mean())
+        if m1 < 1.0:
+            gains.append(1.0)
+        else:
+            gains.append(float(np.clip(m0 / m1, 0.85, 1.15)))
+    out = [im.copy() for im in images]
+    right = out[right_i].astype(np.float32)
+    for c, g in enumerate(gains):
+        right[:, :, c] *= g
+    out[right_i] = np.clip(right, 0, 255).astype(np.uint8)
+    return out
 
 
 def _rigid_template_rect(
@@ -1246,6 +1789,9 @@ def _ecc_strip(
     o = np.asarray(origin, dtype=np.float64)
     cc = 0.0
     for scale, sigma in RIGID_ECC_PYRAMID:
+        # Mid-pyramid already locked: full-res ECC adds little but costs a lot.
+        if scale == 1.0 and float(cc) >= RIGID_ECC_SKIP_FULL_CC:
+            break
         T = cv.GaussianBlur(template, (0, 0), sigma)
         I = cv.GaussianBlur(target, (0, 0), sigma)
         if scale != 1.0:
@@ -1496,37 +2042,6 @@ def choose_seam_x(
     return ox0 + lo + int(np.argmin(window))
 
 
-def balance_overlap_gain(
-    images: list[np.ndarray],
-    masks: list[np.ndarray],
-    corners: list[tuple[int, int]],
-) -> list[np.ndarray]:
-    """Match right-panel mean RGB to left in the overlap (light color balance)."""
-    if len(images) != 2:
-        return images
-    cans, mcans, _x0, _y0, _W, _H = _pair_to_canvas(images, masks, corners)
-    ov = (mcans[0] > 0) & (mcans[1] > 0)
-    if not np.any(ov) or int(ov.sum()) < 1024:
-        return images
-    order = sorted(range(2), key=lambda i: corners[i][0])
-    left_i, right_i = order[0], order[1]
-    if corners[0] == corners[1]:
-        left_i, right_i = 0, 1
-    gains = []
-    for c in range(3):
-        m0 = float(cans[left_i][:, :, c][ov].mean())
-        m1 = float(cans[right_i][:, :, c][ov].mean())
-        if m1 < 1.0:
-            gains.append(1.0)
-        else:
-            gains.append(float(np.clip(m0 / m1, 0.85, 1.15)))
-    out = [im.copy() for im in images]
-    right = out[right_i].astype(np.float32)
-    for c, g in enumerate(gains):
-        right[:, :, c] *= g
-    out[right_i] = np.clip(right, 0, 255).astype(np.uint8)
-    return out
-
 
 def stitch_two_planar(
     left: np.ndarray,
@@ -1534,26 +2049,48 @@ def stitch_two_planar(
     *,
     blend_type: str = BLEND_TYPE,
     blend_strength: int = BLEND_STRENGTH,
-    overlap_frac: float = OVERLAP_FRAC,
+    overlap_frac: float | None = None,
+    axis: str = "h",
     left_mask: np.ndarray | None = None,
     allow_rotation: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
-    """Stitch one adjacent pair with the overlap-strip planar engine."""
+    """Stitch one adjacent pair with the overlap-strip planar engine.
+
+    Default: translation strip lock + bounded rigid (Euclidean) refine on the
+    overlap so re-seated scans (~0.1–1°) stay straight across the join, then a
+    1D piecewise strip remap for leftover ±1–3px seam residuals. Pass
+    ``allow_rotation=False`` only when a pure translation lock is required.
+    """
+    axis = "v" if axis in ("v", "vertical", "y") else "h"
     tx, ty, reg = register_pair_translation(
-        left, right, overlap_frac=overlap_frac
+        left, right, overlap_frac=overlap_frac, axis=axis
     )
+
+    # Rigid refine: warp left onto right's frame (right panel stays unsampled).
     A, t, rigid = register_pair_rigid(
-        left, right, tx, ty, left_mask=left_mask, allow_rotation=allow_rotation
+        left,
+        right,
+        tx,
+        ty,
+        left_mask=left_mask,
+        allow_rotation=bool(allow_rotation),
     )
     fallback = rigid.pop("_translation_fallback", None)
     images, masks = place_pair_rigid(left, right, left_mask, A, t)
     residual = overlap_residual(images, masks)
-    if fallback is not None:
-        # Keep the rotation only if the strip overlay really agrees better.
+    # Skip the expensive translation A/B when rigid already locks tightly.
+    rigid_tight = (
+        int(residual.get("n", 0)) >= 12
+        and float(residual.get("p90_px", 99.0)) <= 1.0
+    )
+    if fallback is not None and not rigid_tight:
         imgs_t, masks_t = place_pair_rigid(left, right, left_mask, *fallback)
         residual_t = overlap_residual(imgs_t, masks_t)
         rigid["residual_translation"] = residual_t
-        if residual_t["p90_px"] <= residual["p90_px"]:
+        # Prefer the lower p90 when both measured; ignore empty (inf) residuals.
+        t_p90 = float(residual_t.get("p90_px", float("inf")))
+        r_p90 = float(residual.get("p90_px", float("inf")))
+        if np.isfinite(t_p90) and (not np.isfinite(r_p90) or t_p90 <= r_p90):
             images, masks, residual = imgs_t, masks_t, residual_t
             A, t = fallback
             rigid["rotation_deg"] = 0.0
@@ -1562,9 +2099,21 @@ def stitch_two_planar(
     reg.update(rigid)
     corners: list[tuple[int, int]] = [(0, 0), (0, 0)]
 
+    images, masks, corners = piecewise_align_pair(
+        images, masks, corners, axis=axis
+    )
+    # Re-measure only when piecewise likely moved something (or residual weak).
+    if not rigid_tight or float(residual.get("med_px", 99.0)) > 0.5:
+        residual_pw = overlap_residual(images, masks)
+        if residual_pw.get("n", 0) >= 6:
+            reg["residual_piecewise"] = residual_pw
+            reg["residual"] = residual_pw
+
     images = balance_overlap_gain(images, masks, corners)
-    seam_x = choose_seam_x(images, masks)
-    reg["seam_x"] = int(seam_x)
+    seam_x = -1
+    if axis == "h":
+        seam_x = choose_seam_x(images, masks)
+        reg["seam_x"] = int(seam_x)
 
     if blend_type == "freq":
         sizes = [(im.shape[1], im.shape[0]) for im in images]
@@ -1581,13 +2130,16 @@ def stitch_two_planar(
             masks,
             corners,
             feather_px=float(SEAM_FEATHER_PX),
+            axis=axis,
             seam_x=seam_x if seam_x >= 0 else None,
         )
     elif blend_type == "no":
-        masks_h = straight_vertical_seam_masks(masks, corners)
-        result_u8, mask_u8 = compose_hard_paste(images, masks_h, corners)
+        if axis == "h":
+            masks_h = straight_vertical_seam_masks(masks, corners)
+            result_u8, mask_u8 = compose_hard_paste(images, masks_h, corners)
+        else:
+            result_u8, mask_u8 = compose_hard_paste(images, masks, corners)
     else:
-        # Feather / multiband via OpenCV blender on translation-placed panels.
         sizes = [(im.shape[1], im.shape[0]) for im in images]
         dst_sz = cv.detail.resultRoi(corners=corners, sizes=sizes)
         blend_width = np.sqrt(dst_sz[2] * dst_sz[3]) * blend_strength / 100.0
@@ -1608,13 +2160,966 @@ def stitch_two_planar(
             mask_u8 = mask_u8[:, :, 0]
 
     result_u8, mask_u8 = trim_opaque(result_u8, mask_u8)
-    reg["A"] = [[float(v) for v in row] for row in A]
-    reg["t"] = [float(v) for v in t]
+    reg["A"] = [[float(v) for v in row] for row in np.asarray(A)]
+    reg["t"] = [float(v) for v in np.asarray(t).ravel()]
     meta = {
         "registration": reg,
+        "tx": float(tx),
+        "ty": float(ty),
         "rotation_deg": float(reg.get("rotation_deg", 0.0)),
+        "axis": axis,
         "engine_revision": ENGINE_REVISION,
         "pipeline": "overlap-strip",
+    }
+    return result_u8, mask_u8, meta
+
+
+def _try_register_pair(
+    a: np.ndarray,
+    b: np.ndarray,
+    *,
+    axis: str,
+    overlap_frac: float | None,
+    quick: bool = False,
+) -> tuple[float, float, dict] | None:
+    try:
+        tx, ty, info = register_pair_translation(
+            a, b, overlap_frac=overlap_frac, axis=axis, quick=quick
+        )
+    except StitchError:
+        return None
+    if float(info.get("phase_resp", 0.0)) < GRAPH_MIN_RESP and float(
+        info.get("ecc_cc", 0.0)
+    ) < 0.20:
+        return None
+    # Reject absurd translations (panels barely overlapping or almost stacked).
+    h0, w0 = a.shape[:2]
+    h1, w1 = b.shape[:2]
+    if axis == "h":
+        if tx < w0 * 0.40 or tx > w0 * 0.95:
+            return None
+        if abs(ty) > min(h0, h1) * 0.35:
+            return None
+    else:
+        if ty < h0 * 0.25 or ty > h0 * 0.90:
+            return None
+        if abs(tx) > min(w0, w1) * 0.35:
+            return None
+    return tx, ty, info
+
+
+def discover_panel_edges(
+    images: list[np.ndarray],
+    *,
+    overlap_frac: float | None = None,
+    probe_scale: float = 0.25,
+    refine_full: bool = True,
+) -> list[dict]:
+    """Try H/V strip locks for every ordered pair; return confident edges.
+
+    Coarse discovery runs on downscaled panels (fast, parallel). Surviving
+    edges are re-locked at full resolution unless ``refine_full=False``
+    (2×2 path only needs topology — ``stitch_grid_2x2`` re-locks pairs).
+    """
+    n = len(images)
+    if n < 2:
+        return []
+
+    scale = float(probe_scale)
+    if scale < 1.0:
+        small = [
+            cv.resize(
+                im,
+                dsize=None,
+                fx=scale,
+                fy=scale,
+                interpolation=cv.INTER_AREA,
+            )
+            for im in images
+        ]
+    else:
+        small = images
+        scale = 1.0
+
+    jobs: list[tuple[int, int, str]] = [
+        (i, j, axis)
+        for i in range(n)
+        for j in range(n)
+        if i != j
+        for axis in ("h", "v")
+    ]
+
+    def _probe(job: tuple[int, int, str]) -> dict | None:
+        i, j, axis = job
+        got = _try_register_pair(
+            small[i],
+            small[j],
+            axis=axis,
+            overlap_frac=overlap_frac if axis == "h" else None,
+            quick=True,
+        )
+        if got is None:
+            return None
+        tx, ty, info = got
+        return {
+            "i": i,
+            "j": j,
+            "tx": float(tx) / scale,
+            "ty": float(ty) / scale,
+            "axis": axis,
+            "score": float(info.get("phase_resp", 0.0)),
+            "registration": info,
+        }
+
+    coarse: list[dict] = []
+    workers = max(1, min(DISCOVER_WORKERS, len(jobs)))
+    if workers == 1 or len(jobs) < 4:
+        for job in jobs:
+            hit = _probe(job)
+            if hit is not None:
+                coarse.append(hit)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_probe, job) for job in jobs]
+            for fut in as_completed(futs):
+                hit = fut.result()
+                if hit is not None:
+                    coarse.append(hit)
+
+    if not coarse:
+        return []
+
+    # Deduplicate to best direction per (unordered pair, axis) before refine.
+    best: dict[tuple[int, int, str], dict] = {}
+    for e in coarse:
+        a, b = int(e["i"]), int(e["j"])
+        lo, hi = (a, b) if a < b else (b, a)
+        key = (lo, hi, e["axis"])
+        prev = best.get(key)
+        if prev is None or e["score"] > prev["score"]:
+            best[key] = e
+
+    if not refine_full or scale >= 1.0:
+        return list(best.values())
+
+    edges: list[dict] = []
+    refine_jobs = list(best.values())
+
+    def _refine(e: dict) -> dict:
+        i, j, axis = int(e["i"]), int(e["j"]), e["axis"]
+        got = _try_register_pair(
+            images[i],
+            images[j],
+            axis=axis,
+            overlap_frac=overlap_frac if axis == "h" else None,
+            quick=False,
+        )
+        if got is None:
+            return e
+        tx, ty, info = got
+        return {
+            "i": i,
+            "j": j,
+            "tx": float(tx),
+            "ty": float(ty),
+            "axis": axis,
+            "score": float(info.get("phase_resp", 0.0)),
+            "registration": info,
+        }
+
+    workers = max(1, min(DISCOVER_WORKERS, len(refine_jobs)))
+    if workers == 1 or len(refine_jobs) < 2:
+        edges = [_refine(e) for e in refine_jobs]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            edges = list(pool.map(_refine, refine_jobs))
+    return edges
+
+
+def solve_panel_positions(
+    n: int,
+    edges: list[dict],
+) -> tuple[list[tuple[float, float]], list[dict]]:
+    """Place panel origins from pairwise translations (MST + least squares)."""
+    if n <= 0:
+        return [], []
+    if not edges:
+        raise StitchError(
+            f"No confident horizontal/vertical overlaps among {n} panels "
+            f"[engine {ENGINE_REVISION}]"
+        )
+
+    # One undirected candidate per (pair, axis): keep the higher-score direction.
+    best: dict[tuple[int, int, str], dict] = {}
+    for e in edges:
+        a, b = int(e["i"]), int(e["j"])
+        axis = e["axis"]
+        lo, hi = (a, b) if a < b else (b, a)
+        key = (lo, hi, axis)
+        # Store as lo→hi measurement.
+        if a < b:
+            tx, ty = float(e["tx"]), float(e["ty"])
+            src, dst = a, b
+        else:
+            # Invert: b at (tx,ty) relative to a ⇒ a at (-tx,-ty) relative to b.
+            # For lo→hi with a>b: lo=b, hi=a, measurement is -e.
+            tx, ty = -float(e["tx"]), -float(e["ty"])
+            src, dst = b, a
+        cand = {
+            "i": src,
+            "j": dst,
+            "tx": tx,
+            "ty": ty,
+            "axis": axis,
+            "score": float(e["score"]),
+            "registration": e.get("registration"),
+        }
+        prev = best.get(key)
+        if prev is None or cand["score"] > prev["score"]:
+            best[key] = cand
+
+    undirected = sorted(best.values(), key=lambda e: -e["score"])
+
+    # Kruskal MST on panels using edge scores.
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> bool:
+        ra, rb = find(a), find(b)
+        if ra == rb:
+            return False
+        parent[rb] = ra
+        return True
+
+    tree: list[dict] = []
+    for e in undirected:
+        if union(int(e["i"]), int(e["j"])):
+            tree.append(e)
+        if len(tree) == n - 1:
+            break
+    if len(tree) < n - 1:
+        raise StitchError(
+            f"Panels do not form one connected overlap graph "
+            f"({len(tree) + 1}/{n} linked) [engine {ENGINE_REVISION}]"
+        )
+
+    # BFS place from panel 0 using tree edges only (initial guess).
+    adj: list[list[tuple[int, float, float]]] = [[] for _ in range(n)]
+    for e in tree:
+        i, j = int(e["i"]), int(e["j"])
+        tx, ty = float(e["tx"]), float(e["ty"])
+        adj[i].append((j, tx, ty))
+        adj[j].append((i, -tx, -ty))
+
+    origins = [(0.0, 0.0)] * n
+    seen = [False] * n
+    root = 0
+    seen[root] = True
+    origins[root] = (0.0, 0.0)
+    queue = [root]
+    while queue:
+        u = queue.pop(0)
+        ux, uy = origins[u]
+        for v, tx, ty in adj[u]:
+            if seen[v]:
+                continue
+            origins[v] = (ux + tx, uy + ty)
+            seen[v] = True
+            queue.append(v)
+
+    # Least-squares refine using confident undirected edges (loop closures).
+    # Drop weak / diagonal false locks (score floor above discovery minimum).
+    ls_edges = [e for e in undirected if float(e["score"]) >= 0.25]
+    if len(ls_edges) < n - 1:
+        ls_edges = undirected
+    # Unknowns: ox[1..n-1], oy[1..n-1] with ox0=oy0=0.
+    m_unk = 2 * (n - 1)
+    if m_unk > 0 and len(ls_edges) >= n - 1:
+        rows: list[list[float]] = []
+        rhs: list[float] = []
+        for e in ls_edges:
+            i, j = int(e["i"]), int(e["j"])
+            tx, ty = float(e["tx"]), float(e["ty"])
+            w = max(float(e["score"]), 0.05)
+            # ox[j] - ox[i] = tx  (and same for y)
+            for comp, target in ((0, tx), (1, ty)):
+                row = [0.0] * m_unk
+                if j > 0:
+                    row[2 * (j - 1) + comp] += w
+                if i > 0:
+                    row[2 * (i - 1) + comp] -= w
+                # When i==0: w*ox[j] = w*target. When j==0: -w*ox[i] = w*target
+                # ⇒ ox[i] = -target, still encoded by A/b below.
+                rows.append(row)
+                rhs.append(w * target)
+        A_m = np.asarray(rows, dtype=np.float64)
+        b_v = np.asarray(rhs, dtype=np.float64)
+        try:
+            sol, *_ = np.linalg.lstsq(A_m, b_v, rcond=None)
+            origins = [(0.0, 0.0)]
+            for k in range(1, n):
+                origins.append(
+                    (float(sol[2 * (k - 1)]), float(sol[2 * (k - 1) + 1]))
+                )
+        except np.linalg.LinAlgError:
+            pass
+
+    # Prefer tree edges first in metadata, then extra loop-closure edges.
+    tree_ids = {(e["i"], e["j"], e["axis"]) for e in tree}
+    extras = [
+        e
+        for e in undirected
+        if (e["i"], e["j"], e["axis"]) not in tree_ids
+    ]
+    used = tree + extras
+    return origins, used
+
+
+def balance_panels_gain(
+    images: list[np.ndarray],
+    masks: list[np.ndarray],
+    corners: list[tuple[int, int]],
+) -> list[np.ndarray]:
+    """Match each later panel's overlap mean RGB to the earliest overlapping one."""
+    if len(images) <= 1:
+        return images
+    out = [im.copy() for im in images]
+    cans, mcans, _x0, _y0, _W, _H = _pair_to_canvas(out, masks, corners)
+    order = sorted(range(len(out)), key=lambda i: (corners[i][0], corners[i][1]))
+    for k, j in enumerate(order):
+        if k == 0:
+            continue
+        # Find an earlier panel that overlaps j.
+        ref = None
+        for i in order[:k]:
+            ov = (mcans[i] > 0) & (mcans[j] > 0)
+            if int(ov.sum()) >= 1024:
+                ref = i
+                break
+        if ref is None:
+            continue
+        ov = (mcans[ref] > 0) & (mcans[j] > 0)
+        gains = []
+        for c in range(3):
+            m0 = float(cans[ref][:, :, c][ov].mean())
+            m1 = float(cans[j][:, :, c][ov].mean())
+            if m1 < 1.0:
+                gains.append(1.0)
+            else:
+                gains.append(float(np.clip(m0 / m1, 0.85, 1.15)))
+        panel = out[j].astype(np.float32)
+        for c, g in enumerate(gains):
+            panel[:, :, c] *= g
+        out[j] = np.clip(panel, 0, 255).astype(np.uint8)
+        # Refresh canvas copy for subsequent matches.
+        cans[j] = np.zeros_like(cans[j])
+        img, mask, corner = out[j], masks[j], corners[j]
+        cx, cy = int(corner[0]), int(corner[1])
+        # Re-paste is handled next loop via fresh _pair_to_canvas when needed;
+        # update local can for chained gains:
+        h, w = img.shape[:2]
+        # Use same paste logic as _pair_to_canvas relative to existing canvas dims.
+        # Simpler: rebuild cans from out after each gain.
+        cans, mcans, _x0, _y0, _W, _H = _pair_to_canvas(out, masks, corners)
+    return out
+
+
+def _classify_2x2_grid(
+    origins: list[tuple[float, float]],
+) -> tuple[int, int, int, int] | None:
+    """Return (tl, tr, bl, br) indices when origins form a 2×2 translation grid."""
+    if len(origins) != 4:
+        return None
+    xs = np.asarray([o[0] for o in origins], dtype=np.float64)
+    ys = np.asarray([o[1] for o in origins], dtype=np.float64)
+    # Two distinct x-clusters and two y-clusters.
+    x_order = list(np.argsort(xs))
+    y_order = list(np.argsort(ys))
+    # Gap between the two middle of sorted coords should dominate.
+    xs_s = np.sort(xs)
+    ys_s = np.sort(ys)
+    x_gap = float(xs_s[2] - xs_s[1])
+    y_gap = float(ys_s[2] - ys_s[1])
+    x_span = float(xs_s[-1] - xs_s[0]) + 1e-6
+    y_span = float(ys_s[-1] - ys_s[0]) + 1e-6
+    if x_gap < 0.35 * x_span or y_gap < 0.35 * y_span:
+        return None
+    x_med = 0.5 * (xs_s[1] + xs_s[2])
+    y_med = 0.5 * (ys_s[1] + ys_s[2])
+    tl = tr = bl = br = -1
+    for i, (x, y) in enumerate(origins):
+        left = x < x_med
+        top = y < y_med
+        if top and left:
+            tl = i
+        elif top and not left:
+            tr = i
+        elif (not top) and left:
+            bl = i
+        else:
+            br = i
+    if len({tl, tr, bl, br}) != 4 or min(tl, tr, bl, br) < 0:
+        return None
+    return tl, tr, bl, br
+
+
+def stitch_grid_2x2(
+    images: list[np.ndarray],
+    grid: tuple[int, int, int, int],
+    *,
+    blend_type: str = BLEND_TYPE,
+    blend_strength: int = BLEND_STRENGTH,
+    overlap_frac: float | None = None,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """2×2 booklet grid: rigid H rows, then rigid vertical join of the rows.
+
+    Each row gets a bounded Euclidean refine so re-seated scans stay straight.
+    Rows often carry different residual rotations (booklet flipped on the
+    glass); stacking them translation-only leaves a large dy(x) across the
+    horizontal seam (guitar neck / mid-grid). A rigid of the whole top row
+    onto the bottom preserves each row's internal H lock while killing that
+    shear. Piecewise strip remap (inside ``stitch_two_planar``) cleans the
+    last ±1–3px.
+    """
+    tl, tr, bl, br = grid
+
+    def _row(pair: tuple[int, int]) -> tuple[np.ndarray, np.ndarray, dict]:
+        a, b = pair
+        return stitch_two_planar(
+            images[a],
+            images[b],
+            blend_type=blend_type,
+            blend_strength=blend_strength,
+            overlap_frac=overlap_frac,
+            axis="h",
+            allow_rotation=True,
+        )
+
+    # Top and bottom rows are independent — stitch in parallel.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_top = pool.submit(_row, (tl, tr))
+        fut_bot = pool.submit(_row, (bl, br))
+        top, _top_m, top_meta = fut_top.result()
+        bottom, _bot_m, bot_meta = fut_bot.result()
+    # Pad to a common width (rows can differ by a few dozen px after rigid).
+    wt, wb = top.shape[1], bottom.shape[1]
+    if wt != wb:
+        W = max(wt, wb)
+        if wt < W:
+            top = cv.copyMakeBorder(
+                top, 0, 0, 0, W - wt, cv.BORDER_REFLECT
+            )
+        if wb < W:
+            bottom = cv.copyMakeBorder(
+                bottom, 0, 0, 0, W - wb, cv.BORDER_REFLECT
+            )
+    result, mask, vert_meta = stitch_two_planar(
+        top,
+        bottom,
+        blend_type=blend_type,
+        blend_strength=blend_strength,
+        overlap_frac=None,
+        axis="v",
+        allow_rotation=True,
+    )
+    meta = {
+        "registrations": [
+            top_meta.get("registration") or {},
+            bot_meta.get("registration") or {},
+            vert_meta.get("registration") or {},
+        ],
+        "grid": {"tl": tl, "tr": tr, "bl": bl, "br": br},
+        "row_rotation_deg": [
+            float(top_meta.get("rotation_deg") or 0.0),
+            float(bot_meta.get("rotation_deg") or 0.0),
+        ],
+        "vert_rotation_deg": float(vert_meta.get("rotation_deg") or 0.0),
+        "vert_tx_ty": (vert_meta.get("tx"), vert_meta.get("ty")),
+        "engine_revision": ENGINE_REVISION,
+        "pipeline": "overlap-strip-grid-2x2-rigid",
+    }
+    return result, mask, meta
+
+
+def _robust_band_shift_horizontal_seam(
+    gray_cans: list[np.ndarray],
+    mask_cans: list[np.ndarray],
+    seam_y: int,
+    *,
+    min_resp: float = 0.10,
+    lf_sigma: float = 2.5,
+) -> tuple[float, float, int] | None:
+    """Median (dx, dy) near a horizontal seam (vertical adjacency)."""
+    if seam_y < 0:
+        return None
+    g0 = cv.GaussianBlur(gray_cans[0], (0, 0), lf_sigma)
+    g1 = cv.GaussianBlur(gray_cans[1], (0, 0), lf_sigma)
+    overlap = (mask_cans[0] > 0) & (mask_cans[1] > 0)
+    H, W = g0.shape
+    band = REFINE_SEAM_BAND
+    y0 = max(0, seam_y - band)
+    y1 = min(H, seam_y + band)
+    if y1 - y0 < 24:
+        return None
+    dxs: list[float] = []
+    dys: list[float] = []
+    for frac in np.linspace(0.08, 0.92, 15):
+        xc = int(W * frac)
+        x0 = xc - 35
+        x1 = xc + 35
+        if x0 < 0 or x1 > W:
+            continue
+        mm = overlap[y0:y1, x0:x1]
+        if float(mm.mean()) < 0.8:
+            continue
+        a = g0[y0:y1, x0:x1].copy()
+        b = g1[y0:y1, x0:x1].copy()
+        a[~mm] = 0
+        b[~mm] = 0
+        win = np.hanning(a.shape[0])[:, None] * np.hanning(a.shape[1])[None, :]
+        shift, resp = cv.phaseCorrelate(a * win, b * win)
+        if resp < min_resp:
+            continue
+        dxs.append(float(shift[0]))
+        dys.append(float(shift[1]))
+    if len(dxs) < 4:
+        return None
+    dx_a = np.asarray(dxs, dtype=np.float64)
+    dy_a = np.asarray(dys, dtype=np.float64)
+    med_x = float(np.median(dx_a))
+    med_y = float(np.median(dy_a))
+    mad_x = float(np.median(np.abs(dx_a - med_x))) + 1e-6
+    mad_y = float(np.median(np.abs(dy_a - med_y))) + 1e-6
+    keep = (np.abs(dx_a - med_x) < 4.0 * 1.4826 * mad_x) & (
+        np.abs(dy_a - med_y) < 4.0 * 1.4826 * mad_y
+    )
+    if int(keep.sum()) < 3:
+        return med_x, med_y, len(dxs)
+    return (
+        float(np.median(dx_a[keep])),
+        float(np.median(dy_a[keep])),
+        int(keep.sum()),
+    )
+
+
+def _ecc_overlap_shift(
+    gray_a: np.ndarray,
+    gray_b: np.ndarray,
+    overlap: np.ndarray,
+) -> tuple[float, float, float] | None:
+    """ECC translation that moves ``gray_b`` onto ``gray_a`` inside overlap."""
+    ys, xs = np.where(overlap)
+    if len(xs) < 2048:
+        return None
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    # Cap ROI for speed / stability.
+    if x1 - x0 > 1400:
+        cx = (x0 + x1) // 2
+        x0, x1 = cx - 700, cx + 700
+    if y1 - y0 > 1400:
+        cy = (y0 + y1) // 2
+        y0, y1 = cy - 700, cy + 700
+    roi = overlap[y0:y1, x0:x1]
+    if float(roi.mean()) < 0.5:
+        return None
+    a = gray_a[y0:y1, x0:x1].astype(np.float32)
+    b = gray_b[y0:y1, x0:x1].astype(np.float32)
+    a = cv.GaussianBlur(a, (0, 0), 1.5)
+    b = cv.GaussianBlur(b, (0, 0), 1.5)
+    a8 = np.clip(a, 0, 255).astype(np.uint8)
+    b8 = np.clip(b, 0, 255).astype(np.uint8)
+    # Masked ECC via zeroing outside overlap.
+    a8 = np.where(roi, a8, 0)
+    b8 = np.where(roi, b8, 0)
+    warp = np.eye(2, 3, dtype=np.float32)
+    criteria = (
+        cv.TERM_CRITERIA_EPS | cv.TERM_CRITERIA_COUNT,
+        80,
+        1e-6,
+    )
+    try:
+        cc, warp = cv.findTransformECC(
+            a8, b8, warp, cv.MOTION_TRANSLATION, criteria, None, 1
+        )
+    except cv.error:
+        return None
+    return float(warp[0, 2]), float(warp[1, 2]), float(cc)
+
+
+def refine_origins_against_edges(
+    images: list[np.ndarray],
+    origins: list[tuple[float, float]],
+    edges: list[dict],
+    *,
+    max_passes: int = 4,
+) -> list[tuple[float, float]]:
+    """Nudge panel origins so each edge's overlap residual shrinks.
+
+    Keeps panel 0 fixed. Band phaseCorrelate + ECC on the overlap ROI.
+    """
+    n = len(images)
+    origins_f = [(float(x), float(y)) for x, y in origins]
+    if n < 2 or not edges:
+        return origins_f
+
+    for _ in range(max_passes):
+        moved = False
+        for e in edges:
+            i, j = int(e["i"]), int(e["j"])
+            axis = e.get("axis", "h")
+            oi, oj = origins_f[i], origins_f[j]
+            base_x = min(oi[0], oj[0])
+            base_y = min(oi[1], oj[1])
+            corners = [
+                (int(round(oi[0] - base_x)), int(round(oi[1] - base_y))),
+                (int(round(oj[0] - base_x)), int(round(oj[1] - base_y))),
+            ]
+            imgs = [images[i], images[j]]
+            masks = [
+                255 * np.ones(images[i].shape[:2], dtype=np.uint8),
+                255 * np.ones(images[j].shape[:2], dtype=np.uint8),
+            ]
+            cans, mcans, _x0, _y0, _W, _H = _pair_to_canvas(imgs, masks, corners)
+            gray_cans = [
+                cv.cvtColor(c, cv.COLOR_BGR2GRAY).astype(np.float32) for c in cans
+            ]
+            mask_bins = [(m > 0).astype(np.uint8) for m in mcans]
+            if axis == "v":
+                _oy0, _oy1, mid = _overlap_mid_y(mcans)
+                if mid < 0:
+                    continue
+                got = _robust_band_shift_horizontal_seam(
+                    gray_cans, mask_bins, mid
+                )
+            else:
+                _ox0, _ox1, mid = _overlap_mid_x(mcans)
+                if mid < 0:
+                    continue
+                got = _robust_band_shift(gray_cans, mask_bins, mid)
+            dtx = dty = 0.0
+            if got is not None:
+                dtx, dty, n_s = got
+                if n_s < 4:
+                    dtx = dty = 0.0
+            ov = (mask_bins[0] > 0) & (mask_bins[1] > 0)
+            ecc = _ecc_overlap_shift(gray_cans[0], gray_cans[1], ov)
+            if ecc is not None and ecc[2] > 0.2:
+                # ECC warp is sampling shift on j — same sense as phaseCorrelate.
+                dtx = 0.5 * dtx + 0.5 * ecc[0] if got is not None else ecc[0]
+                dty = 0.5 * dty + 0.5 * ecc[1] if got is not None else ecc[1]
+            if abs(dtx) < REFINE_MIN_ABS_PX and abs(dty) < REFINE_MIN_ABS_PX:
+                continue
+            if abs(dtx) > REFINE_MAX_ABS_PX or abs(dty) > REFINE_MAX_ABS_PX:
+                continue
+            target = j if j != 0 else i
+            ox, oy = origins_f[target]
+            if target == j:
+                origins_f[target] = (ox - dtx, oy - dty)
+            else:
+                origins_f[target] = (ox + dtx, oy + dty)
+            moved = True
+        if not moved:
+            break
+    return origins_f
+
+
+def compose_grid_seams(
+    images: list[np.ndarray],
+    masks: list[np.ndarray],
+    corners: list[tuple[int, int]],
+    edges: list[dict],
+    *,
+    feather_px: float = SEAM_FEATHER_PX,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compose N panels with mid-overlap cuts on known H/V edges + narrow feather."""
+    if len(images) <= 2:
+        return compose_multi_feather(
+            images, masks, corners, feather_px=feather_px
+        )
+
+    cans, mcans, _x0, _y0, W, H = _pair_to_canvas(images, masks, corners)
+    n = len(cans)
+    cov = [(m > 0) for m in mcans]
+    cover_count = np.zeros((H, W), dtype=np.int16)
+    for c in cov:
+        cover_count += c.astype(np.int16)
+
+    # Start with distance-to-border weights, then boost mid-seam ownership.
+    cap = max(float(feather_px), 48.0)
+    weights = []
+    for c in cov:
+        if not np.any(c):
+            weights.append(np.zeros((H, W), dtype=np.float32))
+            continue
+        dist = cv.distanceTransform(c.astype(np.uint8), cv.DIST_L2, 5)
+        w = np.minimum(dist, cap).astype(np.float32)
+        exclusive = c & (cover_count == 1)
+        w[exclusive] = cap
+        w[~c] = 0.0
+        weights.append(w)
+
+    half = max(int(round(feather_px)), 1)
+    for e in edges:
+        i, j = int(e["i"]), int(e["j"])
+        if i >= n or j >= n:
+            continue
+        axis = e.get("axis", "h")
+        both = cov[i] & cov[j]
+        if not np.any(both):
+            continue
+        if axis == "v":
+            ys = np.where(both.any(axis=1))[0]
+            mid = int((int(ys.min()) + int(ys.max())) // 2)
+            # Upper panel owns above mid; lower owns below.
+            if corners[i][1] <= corners[j][1]:
+                up, lo = i, j
+            else:
+                up, lo = j, i
+            for y in range(max(0, mid - half), min(H, mid + half + 1)):
+                row = both[y]
+                if not np.any(row):
+                    continue
+                t = (y - (mid - half)) / max(2 * half, 1)
+                t = float(np.clip(t, 0.0, 1.0))
+                t = t * t * (3.0 - 2.0 * t)
+                weights[up][y, row] = (1.0 - t) * cap
+                weights[lo][y, row] = t * cap
+            above = both.copy()
+            above[mid:, :] = False
+            below = both.copy()
+            below[: mid + 1, :] = False
+            weights[up][above] = cap
+            weights[lo][above] = 0.0
+            weights[up][below] = 0.0
+            weights[lo][below] = cap
+        else:
+            xs = np.where(both.any(axis=0))[0]
+            mid = int((int(xs.min()) + int(xs.max())) // 2)
+            if corners[i][0] <= corners[j][0]:
+                left, right = i, j
+            else:
+                left, right = j, i
+            for x in range(max(0, mid - half), min(W, mid + half + 1)):
+                col = both[:, x]
+                if not np.any(col):
+                    continue
+                t = (x - (mid - half)) / max(2 * half, 1)
+                t = float(np.clip(t, 0.0, 1.0))
+                t = t * t * (3.0 - 2.0 * t)
+                weights[left][col, x] = (1.0 - t) * cap
+                weights[right][col, x] = t * cap
+            left_band = both.copy()
+            left_band[:, mid:] = False
+            right_band = both.copy()
+            right_band[:, : mid + 1] = False
+            weights[left][left_band] = cap
+            weights[right][left_band] = 0.0
+            weights[left][right_band] = 0.0
+            weights[right][right_band] = cap
+
+    stack = np.stack(weights, axis=0)
+    covered = cover_count > 0
+    # Hard ownership (argmax) avoids ghosting when a few px of residual
+    # remain; a narrow distance feather only near ownership boundaries.
+    owner = np.argmax(stack, axis=0).astype(np.int32)
+    owner_mask = np.zeros((H, W), dtype=np.uint8)
+    out = np.zeros((H, W, 3), dtype=np.float32)
+    for i in range(n):
+        take = covered & (owner == i)
+        out[take] = cans[i][take]
+        owner_mask[take] = 255
+    # Very narrow tone feather only (not content mix of misaligned panels).
+    # Full soft blend across residual misalignment reads as ghosted text; a
+    # 2px ramp is enough to hide hard cut tone jumps without doubling glyphs.
+    multi = cover_count >= 2
+    micro = min(3, max(int(round(feather_px / 8.0)), 1))
+    if np.any(multi) and micro > 0:
+        edge = np.zeros((H, W), dtype=np.uint8)
+        for i in range(n):
+            m = (owner == i).astype(np.uint8)
+            dil = cv.dilate(m, np.ones((3, 3), np.uint8))
+            edge |= ((dil > 0) & (m == 0)).astype(np.uint8)
+        edge = (edge > 0) & multi
+        if np.any(edge):
+            dist_edge = cv.distanceTransform(
+                (~edge).astype(np.uint8), cv.DIST_L2, 5
+            )
+            feather_zone = multi & (dist_edge <= micro)
+            if np.any(feather_zone):
+                denom = np.maximum(stack.sum(axis=0), 1e-6)
+                soft = np.zeros((H, W, 3), dtype=np.float32)
+                for i in range(n):
+                    wi = (stack[i] / denom).astype(np.float32)
+                    soft += cans[i].astype(np.float32) * wi[..., None]
+                t = np.clip(
+                    1.0 - dist_edge / max(micro, 1), 0.0, 1.0
+                ).astype(np.float32)
+                mix = feather_zone.astype(np.float32) * t
+                out = out * (1.0 - mix[..., None]) + soft * mix[..., None]
+
+    out_mask = covered.astype(np.uint8) * 255
+    return np.clip(out, 0, 255).astype(np.uint8), out_mask
+
+
+def stitch_multi_planar(
+    images: list[np.ndarray],
+    *,
+    blend_type: str = BLEND_TYPE,
+    blend_strength: int = BLEND_STRENGTH,
+    overlap_frac: float | None = None,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Stitch 3+ panels via H/V adjacency graph + global translation layout."""
+    if len(images) < 2:
+        raise StitchError("Need at least two images to stitch")
+    if len(images) == 2:
+        return stitch_two_planar(
+            images[0],
+            images[1],
+            blend_type=blend_type,
+            blend_strength=blend_strength,
+            overlap_frac=overlap_frac,
+        )
+
+    # Coarse topology first: 2×2 grids re-lock pairs inside stitch_grid_2x2,
+    # so skipping full-res edge refine + origin polish saves ~1–2 minutes.
+    edges = discover_panel_edges(
+        images, overlap_frac=overlap_frac, refine_full=False
+    )
+    origins, used_edges = solve_panel_positions(len(images), edges)
+    grid = _classify_2x2_grid(origins)
+
+    # Preferred 2×2 path: rigid H rows + rigid vertical join of composed rows.
+    if grid is not None:
+        result_u8, mask_u8, meta = stitch_grid_2x2(
+            images,
+            grid,
+            blend_type=blend_type,
+            blend_strength=blend_strength,
+            overlap_frac=overlap_frac,
+        )
+        meta["edges"] = [
+            {
+                "i": e["i"],
+                "j": e["j"],
+                "tx": e["tx"],
+                "ty": e["ty"],
+                "axis": e["axis"],
+                "score": e["score"],
+            }
+            for e in used_edges
+        ]
+        meta["origins"] = [(float(x), float(y)) for x, y in origins]
+        meta["discover"] = "coarse-topology"
+        return result_u8, mask_u8, meta
+
+    # Non-2×2: upgrade coarse edges to full-res locks, then polish origins.
+    edges = discover_panel_edges(
+        images, overlap_frac=overlap_frac, refine_full=True
+    )
+    origins, used_edges = solve_panel_positions(len(images), edges)
+    origins = refine_origins_against_edges(images, origins, used_edges)
+
+    # Bake sub-pixel origins into panel warps; integer corners for compose.
+    placed: list[np.ndarray] = []
+    masks: list[np.ndarray] = []
+    corners: list[tuple[int, int]] = []
+    for im, (ox, oy) in zip(images, origins):
+        cix, ciy = int(np.floor(ox)), int(np.floor(oy))
+        fx, fy = float(ox - cix), float(oy - ciy)
+        panel = im
+        mask = 255 * np.ones((im.shape[0], im.shape[1]), dtype=np.uint8)
+        if abs(fx) > 1e-3 or abs(fy) > 1e-3:
+            M = np.array([[1.0, 0.0, -fx], [0.0, 1.0, -fy]], dtype=np.float32)
+            h1, w1 = panel.shape[:2]
+            panel = cv.warpAffine(
+                panel,
+                M,
+                (w1, h1),
+                flags=cv.INTER_CUBIC,
+                borderMode=cv.BORDER_REFLECT,
+            )
+            mask = cv.warpAffine(
+                mask,
+                M,
+                (w1, h1),
+                flags=cv.INTER_NEAREST,
+                borderMode=cv.BORDER_CONSTANT,
+            )
+        placed.append(panel)
+        masks.append(mask)
+        corners.append((cix, ciy))
+
+    placed = balance_panels_gain(placed, masks, corners)
+
+    if blend_type == "freq":
+        sizes = [(im.shape[1], im.shape[0]) for im in placed]
+        dst_sz = cv.detail.resultRoi(corners=corners, sizes=sizes)
+        feather_px = max(
+            16.0, float(np.sqrt(dst_sz[2] * dst_sz[3]) * blend_strength / 100.0)
+        )
+        result_u8, mask_u8 = compose_frequency_split(
+            placed, masks, corners, lf_sigma=LF_SIGMA, feather_px=feather_px
+        )
+    elif blend_type == "seam":
+        result_u8, mask_u8 = compose_grid_seams(
+            placed,
+            masks,
+            corners,
+            used_edges,
+            feather_px=float(SEAM_FEATHER_PX),
+        )
+    elif blend_type == "no":
+        result_u8, mask_u8 = compose_hard_paste(placed, masks, corners)
+    else:
+        sizes = [(im.shape[1], im.shape[0]) for im in placed]
+        dst_sz = cv.detail.resultRoi(corners=corners, sizes=sizes)
+        blend_width = np.sqrt(dst_sz[2] * dst_sz[3]) * blend_strength / 100.0
+        if blend_type == "multiband":
+            blender = cv.detail_MultiBandBlender()
+            bands = int(np.log(max(blend_width, 1.0)) / np.log(2.0) - 1.0)
+            blender.setNumBands(max(1, bands))
+        else:
+            blender = cv.detail_FeatherBlender()
+            blender.setSharpness(1.0 / max(blend_width, 1.0))
+        blender.prepare(dst_sz)
+        for img, mask, corner in zip(placed, masks, corners):
+            blender.feed(cv.UMat(img.astype(np.int16)), mask, corner)
+        result, result_mask = blender.blend(None, None)
+        result_u8 = cv.convertScaleAbs(result)
+        mask_u8 = result_mask
+        if mask_u8 is not None and len(mask_u8.shape) == 3:
+            mask_u8 = mask_u8[:, :, 0]
+
+    result_u8, mask_u8 = trim_opaque(result_u8, mask_u8)
+    meta = {
+        "registrations": [e.get("registration") or {} for e in used_edges],
+        "edges": [
+            {
+                "i": e["i"],
+                "j": e["j"],
+                "tx": e["tx"],
+                "ty": e["ty"],
+                "axis": e["axis"],
+                "score": e["score"],
+            }
+            for e in used_edges
+        ],
+        "origins": [(float(x), float(y)) for x, y in origins],
+        "grid": (
+            {"tl": grid[0], "tr": grid[1], "bl": grid[2], "br": grid[3]}
+            if grid is not None
+            else None
+        ),
+        "engine_revision": ENGINE_REVISION,
+        "pipeline": (
+            "overlap-strip-grid-2x2" if grid is not None else "overlap-strip-grid"
+        ),
     }
     return result_u8, mask_u8, meta
 
@@ -1631,12 +3136,10 @@ def stitch_planar(
     blend_type: str = BLEND_TYPE,
     legacy_opencv_stitcher: bool = False,
     overlap_frac: float = OVERLAP_FRAC,
-    allow_rotation: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     """Return (bgr_uint8, mask_uint8, meta_from_first).
 
-    Default: constrained overlap-strip planar chain (rigid: translation plus
-    a small bounded rotation; ``allow_rotation=False`` for translation only).
+    Default: constrained overlap-strip planar chain (translation only).
     Pass ``legacy_opencv_stitcher=True`` for the old ``cv.detail`` path.
     """
     if legacy_opencv_stitcher:
@@ -1663,32 +3166,43 @@ def stitch_planar(
         full_imgs.append(bgr)
         metas.append(meta)
 
-    # Successive pairwise onto an accumulating canvas (left → right).
-    acc = full_imgs[0]
-    acc_mask = 255 * np.ones((acc.shape[0], acc.shape[1]), dtype=np.uint8)
-    regs: list[dict] = []
-    for i in range(1, len(full_imgs)):
+    if len(full_imgs) == 2:
+        # Classic left→right pair path (unchanged quality).
         acc, acc_mask, pair_meta = stitch_two_planar(
-            acc,
-            full_imgs[i],
+            full_imgs[0],
+            full_imgs[1],
             blend_type=blend_type,
             blend_strength=blend_strength,
             overlap_frac=overlap_frac,
-            left_mask=acc_mask,
-            allow_rotation=allow_rotation,
         )
-        regs.append(pair_meta.get("registration") or {})
+        regs = [pair_meta.get("registration") or {}]
+        pipeline = "overlap-strip"
+        extra = {}
+    else:
+        # 3+: discover H/V adjacencies (2×2 booklet grids, etc.).
+        acc, acc_mask, pair_meta = stitch_multi_planar(
+            full_imgs,
+            blend_type=blend_type,
+            blend_strength=blend_strength,
+            overlap_frac=overlap_frac,
+        )
+        regs = pair_meta.get("registrations") or []
+        pipeline = pair_meta.get("pipeline") or "overlap-strip-grid"
+        extra = {
+            "edges": pair_meta.get("edges"),
+            "origins": pair_meta.get("origins"),
+        }
 
     meta = dict(metas[0])
     meta["paths_used"] = [str(p) for p in paths]
     meta["dropped"] = []
     meta["count"] = len(full_imgs)
     meta["engine_revision"] = ENGINE_REVISION
-    meta["pipeline"] = "overlap-strip"
+    meta["pipeline"] = pipeline
     meta["registrations"] = regs
-    meta["rotations_deg"] = [float(r.get("rotation_deg", 0.0)) for r in regs]
     meta["match_conf_used"] = None
     meta["conf_thresh_used"] = None
+    meta.update(extra)
     return acc, acc_mask, meta
 
 
@@ -2062,8 +3576,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Planar stitch overlapping flatbed TIFF scans "
-            "(overlap-strip rigid lock: translation + small placement "
-            "rotation; no scale/perspective)."
+            "(overlap-strip translation; no rotation/perspective)."
         )
     )
     parser.add_argument(
@@ -2124,14 +3637,6 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Use the old cv.detail affine stitcher (A/B only)",
     )
-    parser.add_argument(
-        "--no-rotation",
-        action="store_true",
-        help=(
-            "Translation only: skip the small rotation that keeps lines "
-            "straight when the booklet moved between scans"
-        ),
-    )
     args = parser.parse_args(argv)
     as_json = args.json
 
@@ -2161,7 +3666,6 @@ def main(argv: list[str] | None = None) -> int:
             blend_type=args.blend,
             legacy_opencv_stitcher=bool(args.legacy_opencv_stitcher),
             overlap_frac=float(args.overlap_frac),
-            allow_rotation=not args.no_rotation,
         )
         dpi = meta.get("dpi") or (600.0, 600.0)
         if isinstance(dpi, (int, float)):
@@ -2197,10 +3701,7 @@ def main(argv: list[str] | None = None) -> int:
 
     h, w = bgr.shape[:2]
     pipeline = meta.get("pipeline") or "overlap-strip"
-    rotations = meta.get("rotations_deg") or []
     msg = f"Stitched {meta['count']} panels → {w}×{h} [{pipeline}]"
-    if any(abs(r) > 0 for r in rotations):
-        msg += " (aligned rotation " + ", ".join(f"{r:+.3f}°" for r in rotations) + ")"
     if meta.get("dropped"):
         msg += f" (dropped unmatched: {', '.join(meta['dropped'])})"
 
@@ -2217,7 +3718,6 @@ def main(argv: list[str] | None = None) -> int:
             "tiff": all(_is_tiff(p) for p in paths),
             "engineRevision": ENGINE_REVISION,
             "pipeline": pipeline,
-            "rotationsDeg": rotations,
             "matchConf": meta.get("match_conf_used"),
             "confThresh": meta.get("conf_thresh_used"),
         },

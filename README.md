@@ -1,6 +1,6 @@
 # Stitch
 
-Mac-native drop target for planar-stitching overlapping flatbed TIFF scans (CD booklets / multipanel digipaks). Overlap-strip rigid registration (translation plus the small rotation from re-placing the booklet on the glass), light gain balance, narrow feather at the best-aligned column. No scale, no perspective, no panorama skew.
+Mac-native drop target for planar-stitching overlapping flatbed TIFF scans (CD booklets / multipanel digipaks). Overlap-strip registration (phase + ECC), optional rigid Euclidean refine for small re-seat rotations, light gain balance, narrow mid-overlap feather. For 3+ panels (e.g. 2×2 grids when artwork is larger than the glass), discovers horizontal and vertical adjacencies, locks each row rigidly then stacks rows translation-only, and composes with mid-overlap ownership. No perspective / panorama skew.
 
 Same layout as [descreen](../descreen): Python **engine** + AppKit **app**.
 
@@ -34,7 +34,7 @@ cd engine && ./setup.sh
 
 Inputs are sorted by filename unless you pass `--keep-order`. Output defaults to `<first>-stitched.tif`.
 
-Default pipeline: predicted overlap strips → phase correlation + ECC translation lock → rigid ECC refine on the strip (rotation bounded to ±2°, kept only when the overlay residual improves) → gain → seam at the overlap column where both panels agree best, soft feather. The right panel keeps its scan geometry; earlier panels are rotated onto it (as ICE does), so a straight line crossing the overlap stays straight. `--no-rotation` forces translation only. Pass `--legacy-opencv-stitcher` only for A/B against the old `cv.detail` path. No straighten / crop / autocomplete UI.
+Default pipeline: predicted overlap strips → phase correlation + ECC → rigid strip refine when a small rotation helps → 1D piecewise seam remap → gain + soft feather. Three or more inputs use H/V strip locks; 2×2 grids discover topology at 0.25× (parallel), then stitch each row rigidly and rigidly stack the rows. Pass `--legacy-opencv-stitcher` only for A/B against the old `cv.detail` path. No straighten / crop / autocomplete UI.
 
 ## License
 
