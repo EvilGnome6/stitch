@@ -3,11 +3,13 @@
 
 Default path is a constrained overlap-strip planar engine: translation
 registration on the predicted overlap (phase correlation + ECC), optional
-1D seam polish, light overlap gain, and a narrow mid-overlap feather.
-No rotation or perspective — flatbed panels stay square.
+bounded rigid rotation, 1D seam polish, light overlap gain, and a narrow
+mid-overlap feather. No perspective — flatbed panels stay square.
 
-For 3+ panels (e.g. 2×2 booklet grids taller/wider than the glass), the
-engine discovers horizontal *and* vertical adjacencies, solves a global
+Two-panel scans may overlap left/right *or* top/bottom. The engine probes
+both axes (and both orders) and keeps the stronger planar lock. For 3+
+panels (e.g. 2×2 booklet grids taller/wider than the glass), the engine
+discovers horizontal *and* vertical adjacencies, solves a global
 translation layout, then composes with mid-overlap feathering.
 
 Legacy OpenCV ``cv.detail`` affine stitcher remains behind
@@ -54,7 +56,10 @@ MATCH_FALLBACKS = (
     (0.3, 0.3),
 )
 # Bumped when match/seam defaults change so a stale app Resources engine is obvious.
-ENGINE_REVISION = "2026-12-06-multipanel-fast"
+ENGINE_REVISION = "2026-12-25-pair-hv"
+# Two-panel H/V probe: cheap 0.25× locks, then full-res stitch on the winner.
+PAIR_ARRANGE_PROBE_SCALE = 0.25
+PAIR_ARRANGE_MIN_NCC = 0.25
 # Re-placing the booklet between scans rotates it slightly (seen 0.08–1.1°).
 # Translation alone cannot keep a line straight across the seam then, so the
 # strip refine estimates a rigid motion. Larger angles mean a bad lock.
@@ -2208,6 +2213,114 @@ def _try_register_pair(
     return tx, ty, info
 
 
+def _arrangement_geometry_ok(
+    axis: str,
+    tx: float,
+    ty: float,
+    left: np.ndarray,
+    right: np.ndarray,
+) -> bool:
+    """Reject pair translations that cannot be a booklet overlap on ``axis``."""
+    h0, w0 = left.shape[:2]
+    h1, w1 = right.shape[:2]
+    if axis == "h":
+        if tx < w0 * 0.35 or tx > w0 * 0.97:
+            return False
+        if abs(ty) > min(h0, h1) * 0.35:
+            return False
+        return True
+    # Vertical booklet overlap is often large (artwork taller than the glass),
+    # so the lower origin can sit just under 25% of panel height.
+    if ty < h0 * 0.10 or ty > h0 * 0.92:
+        return False
+    if abs(tx) > min(w0, w1) * 0.35:
+        return False
+    return True
+
+
+def _arrangement_rank(info: dict) -> tuple[float, float, float]:
+    return (
+        float(info.get("overlap_ncc", -1.0)),
+        float(info.get("phase_resp", 0.0)),
+        float(info.get("ecc_cc", 0.0)),
+    )
+
+
+def choose_two_panel_arrangement(
+    first: np.ndarray,
+    second: np.ndarray,
+    *,
+    overlap_frac: float | None = None,
+    probe_scale: float = PAIR_ARRANGE_PROBE_SCALE,
+) -> tuple[int, int, str, dict]:
+    """Pick left/right vs top/bottom, and panel order, from strip locks.
+
+    Returns ``(i_lead, i_follow, axis, info)`` so ``first/second[i_lead]`` is
+    the left or top panel. Filename order is only a fallback when no probe
+    clears the overlap NCC floor.
+    """
+    images = [first, second]
+    scale = float(probe_scale)
+    if scale < 1.0:
+        small = [
+            cv.resize(
+                im,
+                dsize=None,
+                fx=scale,
+                fy=scale,
+                interpolation=cv.INTER_AREA,
+            )
+            for im in images
+        ]
+    else:
+        small = images
+        scale = 1.0
+
+    candidates: list[tuple[tuple[float, float, float], int, int, str, dict]] = []
+    for i, j in ((0, 1), (1, 0)):
+        for axis in ("h", "v"):
+            frac = overlap_frac if axis == "h" else None
+            try:
+                tx, ty, info = register_pair_translation(
+                    small[i],
+                    small[j],
+                    overlap_frac=frac,
+                    axis=axis,
+                    quick=True,
+                )
+            except StitchError:
+                continue
+            if not _arrangement_geometry_ok(axis, tx, ty, small[i], small[j]):
+                continue
+            ncc = float(info.get("overlap_ncc", -1.0))
+            if ncc < PAIR_ARRANGE_MIN_NCC:
+                continue
+            packed = {
+                "axis": axis,
+                "order": [i, j],
+                "probe_scale": scale,
+                "tx": float(tx) / scale,
+                "ty": float(ty) / scale,
+                "overlap_ncc": ncc,
+                "phase_resp": float(info.get("phase_resp", 0.0)),
+                "ecc_cc": float(info.get("ecc_cc", 0.0)),
+                "overlap_frac": info.get("overlap_frac"),
+            }
+            candidates.append((_arrangement_rank(info), i, j, axis, packed))
+
+    if not candidates:
+        return 0, 1, "h", {
+            "axis": "h",
+            "order": [0, 1],
+            "fallback": "filename-h",
+        }
+
+    candidates.sort(key=lambda c: c[0], reverse=True)
+    _rank, i, j, axis, packed = candidates[0]
+    packed["candidates"] = [c[4] for c in candidates]
+    return i, j, axis, packed
+
+
 def discover_panel_edges(
     images: list[np.ndarray],
     *,
@@ -3167,17 +3280,25 @@ def stitch_planar(
         metas.append(meta)
 
     if len(full_imgs) == 2:
-        # Classic left→right pair path (unchanged quality).
-        acc, acc_mask, pair_meta = stitch_two_planar(
+        # Probe H/V (and both orders); keep the stronger planar overlap lock.
+        i_lead, i_follow, axis, layout = choose_two_panel_arrangement(
             full_imgs[0],
             full_imgs[1],
-            blend_type=blend_type,
-            blend_strength=blend_strength,
             overlap_frac=overlap_frac,
         )
+        # ``--overlap-frac`` is the horizontal prior; vertical uses its own.
+        pair_overlap = overlap_frac if axis == "h" else None
+        acc, acc_mask, pair_meta = stitch_two_planar(
+            full_imgs[i_lead],
+            full_imgs[i_follow],
+            blend_type=blend_type,
+            blend_strength=blend_strength,
+            overlap_frac=pair_overlap,
+            axis=axis,
+        )
         regs = [pair_meta.get("registration") or {}]
-        pipeline = "overlap-strip"
-        extra = {}
+        pipeline = "overlap-strip" if axis == "h" else "overlap-strip-v"
+        extra = {"axis": axis, "arrangement": layout}
     else:
         # 3+: discover H/V adjacencies (2×2 booklet grids, etc.).
         acc, acc_mask, pair_meta = stitch_multi_planar(
@@ -3576,7 +3697,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Planar stitch overlapping flatbed TIFF scans "
-            "(overlap-strip translation; no rotation/perspective)."
+            "(overlap-strip; auto left/right or top/bottom; small rotation OK)."
         )
     )
     parser.add_argument(
